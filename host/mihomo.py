@@ -57,6 +57,7 @@ SUBSCRIPTION_PORTS = {443, 8443}
 SUBSCRIPTION_CREDENTIALS = Path("/run/credentials/mihomo.service")
 SUBSCRIPTION_EXCLUSIONS = "direct|reject|reject-drop|pass|pass-rule|rematch|compatible|dns"
 ADOPTED_SUBSCRIPTION_DIRECTORY = "nx-network-admin-subscriptions"
+CREATED_PROVIDER_DIRECTORY = "nx-network-admin-rules"
 SUBSCRIPTION_PROVIDER_PREFIX = "nx-sub-"
 SUBSCRIPTION_TYPES = {
     "Shadowsocks", "ShadowsocksR", "Snell", "Socks5", "Http", "Vmess", "Vless", "Trojan",
@@ -81,6 +82,7 @@ COMPRESSED_LIMIT = 32 * 1024 * 1024
 BINARY_LIMIT = 96 * 1024 * 1024
 RULE_LIMIT = 2000
 NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+CREATED_PROVIDER_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}\Z")
 GROUP_PATTERN = re.compile(r"[^,\x00-\x1f\x7f]{1,128}\Z")
 LABEL_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 TOKEN_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
@@ -93,6 +95,10 @@ OPERATIONS = {
     "mihomo.install.apply": ("revision",),
     "mihomo.rules.preview": ("provider", "rules"),
     "mihomo.rules.apply": ("provider", "rules", "revision"),
+    "mihomo.domain.preview": ("provider", "domain", "domain_type"),
+    "mihomo.domain.apply": ("provider", "domain", "domain_type", "revision"),
+    "mihomo.provider.preview": ("provider", "group"),
+    "mihomo.provider.apply": ("provider", "group", "revision"),
     "mihomo.subscription.preview": ("action",),
     "mihomo.subscription.apply": ("action", "revision"),
     "mihomo.rollback": ("token",),
@@ -522,6 +528,7 @@ class _Host:
     def __init__(self, policy):
         self.policy = _object(policy)
         self.managed = _owned_manifest() is not None
+        self.allow_provider_create = not self.managed and policy.get("allow_rule_provider_create") is True
         self.subscription_groups = ()
         self.subscription_select_group = ""
         if "subscription_select_group" in self.policy:
@@ -570,6 +577,14 @@ class _Host:
                     "probe_domains": _probe_domains(spec.get("probe_domains", [])),
                 }
             self.controller = _controller_policy(policy["controller"]) if "controller" in policy else None
+            if self.allow_provider_create:
+                owned, _ = _created_provider_state()
+                for name, group in owned.items():
+                    _require(name not in self.providers, "Managed Mihomo rule provider collides with an approved provider")
+                    path = _created_provider_path(self, name)
+                    _require(all(item["path"] != path for item in self.providers.values()),
+                             "Managed Mihomo rule provider path collides with an approved provider")
+                    self.providers[name] = {"path": path, "group": group, "probe_domains": ()}
 
     def provider(self, name):
         _require(isinstance(name, str) and name in self.providers, "Mihomo provider is outside the allowlist")
@@ -591,7 +606,8 @@ def _inventory(host):
         binary = Path("/usr/bin/mihomo")
         exists = True
     providers = []
-    config = _yaml_object(_host_config(host)) if host.providers else {}
+    can_create = bool(host.allow_provider_create and host.controller and exists)
+    config = _yaml_object(_host_config(host)) if host.providers or can_create else {}
     checked_at = datetime.now(UTC).isoformat(timespec="seconds")
     for name, spec in sorted(host.providers.items()):
         _validate_wiring(config, host.home, name, spec)
@@ -610,7 +626,10 @@ def _inventory(host):
     result = {"version": _version(binary) if exists else "", "installed": exists, "providers": providers,
               "subscriptions_managed": host.supports_subscriptions(),
               "subscription_groups": list(host.subscription_groups),
-              "subscriptions": subscriptions, "route": host.subscription_state["route"]}
+              "subscriptions": subscriptions, "route": host.subscription_state["route"],
+              "provider_creation_enabled": can_create,
+              "provider_create_groups": _provider_create_groups(config) if can_create else [],
+              "provider_create_fake_ip": can_create and _provider_fake_ip_supported(config)}
     if host.subscription_select_group:
         ready, selection = _dedicated_subscription_status(host)
         result.update({"subscription_dedicated_group": host.subscription_select_group,
@@ -625,27 +644,56 @@ def _target_revision(host):
     }))
 
 
-def _plan_rules(host, args):
+def _domain_rule(args):
+    kind = args.get("domain_type")
+    _require(kind in ("DOMAIN", "DOMAIN-SUFFIX") and isinstance(args.get("domain"), str),
+             "Use DOMAIN or DOMAIN-SUFFIX for the new rule")
+    return f"{kind},{_domain(args['domain'].strip())}"
+
+
+def _same_domain_rule(existing, requested):
+    kind, _, value = existing.partition(",")
+    if kind.strip().upper() != requested.partition(",")[0]:
+        return False
+    try:
+        return _domain_rule({"domain_type": kind.strip().upper(), "domain": value}) == requested
+    except ValueError:
+        return False
+
+
+def _plan_rules(host, args, *, append_domain=False):
     host.require_controller()
     name = args["provider"]
     spec = host.provider(name)
-    rules = _rules(args["rules"])
     config = _host_config(host)
     _validate_wiring(_yaml_object(config), host.home, name, spec)
     original, metadata = _read(spec["path"])
     before = _provider_rules(original)
-    revision = _digest(_json_bytes({
+    requested = ""
+    if append_domain:
+        requested = _domain_rule(args)
+        rules = before if any(_same_domain_rule(line, requested) for line in before) else [*before, requested]
+        _rules(rules, canonical=False)
+    else:
+        rules = _rules(args["rules"])
+    revision_data = {
         "name": name, "group": spec["group"], "path": str(spec["path"]),
         "config": _digest(config), "before": _digest(original), "rules": rules,
         "target": _target_revision(host),
-    }))
+    }
+    if append_domain:
+        revision_data["add_domain"] = requested
+    revision = _digest(_json_bytes(revision_data))
     old_set, new_set = set(before), set(rules)
-    return {
+    plan = {
         "revision": revision,
         "summary": {"provider": name, "group": spec["group"], "rules": rules,
                     "added": [item for item in rules if item not in old_set],
                     "removed": [item for item in before if item not in new_set]},
-    }, original, metadata, _digest(config)
+    }
+    if append_domain:
+        plan["summary"]["rule"] = requested
+    return plan, original, metadata, _digest(config)
 
 
 def _state_setup():
@@ -743,8 +791,8 @@ def _restore_rules(host, transaction):
     _refresh(host.controller, transaction["name"], spec, len(_provider_rules(original)))
 
 
-def _apply_rules(host, args):
-    preview, original, metadata, config = _plan_rules(host, args)
+def _apply_rules(host, args, *, append_domain=False):
+    preview, original, metadata, config = _plan_rules(host, args, append_domain=append_domain)
     _require(args["revision"] == preview["revision"], "Mihomo rules preview is stale")
     name, rules = args["provider"], preview["summary"]["rules"]
     spec = host.provider(name)
@@ -771,6 +819,335 @@ def _apply_rules(host, args):
         raise ValueError("Mihomo rules apply failed; previous provider restored") from error
     _finish_transaction(transaction, "applied")
     return {"token": transaction["token"], "revision": _digest(candidate), "changed": True}
+
+
+def _created_provider_state():
+    path = STATE_DIR / "created-rule-providers.json"
+    try:
+        raw, _ = _read(path, private=True)
+    except FileNotFoundError:
+        return {}, None
+    state = _object(json.loads(raw))
+    _require(all(CREATED_PROVIDER_NAME.fullmatch(name) and group in ("DIRECT", "PROXY", SUBSCRIPTION_GROUP)
+                 for name, group in state.items()), "Invalid managed Mihomo rule provider inventory")
+    return state, raw
+
+
+def _created_provider_path(host, name):
+    _require(isinstance(name, str) and CREATED_PROVIDER_NAME.fullmatch(name),
+             "Invalid Mihomo rule provider name")
+    return _path(host.home / CREATED_PROVIDER_DIRECTORY / (name + ".yaml"))
+
+
+def _provider_create_groups(config):
+    groups = config.get("proxy-groups")
+    groups = groups if isinstance(groups, list) else []
+    available = ["DIRECT"]
+    for name, kind in (("PROXY", "fallback"), (SUBSCRIPTION_GROUP, "select")):
+        matches = [group for group in groups if isinstance(group, dict) and group.get("name") == name]
+        if len(matches) == 1 and matches[0].get("type") == kind:
+            available.append(name)
+    return available
+
+
+def _terminal_match(rules):
+    _require(isinstance(rules, list) and rules and all(isinstance(rule, str) for rule in rules),
+             "Mihomo requires an ordered rule list ending in MATCH")
+    _require([i for i, rule in enumerate(rules) if rule.partition(",")[0].strip().upper() == "MATCH"]
+             == [len(rules) - 1], "Mihomo requires exactly one terminal MATCH rule")
+    return len(rules) - 1
+
+
+def _provider_fake_ip_supported(config):
+    dns = config.get("dns")
+    if (not isinstance(dns, dict) or dns.get("enable") is not True
+            or dns.get("enhanced-mode") != "fake-ip" or dns.get("fake-ip-filter-mode") != "rule"):
+        return False
+    try:
+        _terminal_match(dns.get("fake-ip-filter"))
+    except ValueError:
+        return False
+    return True
+
+
+def _provider_create_config(raw, name, group, path, fake_ip):
+    # Use YAML locations to add only the new fields, then compare the full parsed
+    # result to the intended edits. Existing rules, comments and groups stay put.
+    source = raw.decode("utf-8")
+    try:
+        _require(not any(isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None)
+                         for event in yaml.parse(source)), "Creating a Mihomo rule provider requires YAML without aliases")
+        root = yaml.compose(source, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as error:
+        raise ValueError("Invalid Mihomo YAML for rule provider creation") from error
+    _require(isinstance(root, yaml.MappingNode), "Invalid Mihomo configuration")
+    document = _yaml_object(raw)
+    position = _terminal_match(document.get("rules"))
+    spec = {"type": "file", "behavior": "classical", "format": "yaml", "path": path}
+    edits = []
+
+    def insert_mapping(node, key, value):
+        _require(isinstance(node, yaml.MappingNode), "Invalid Mihomo YAML mapping")
+        encoded = json.dumps(value, ensure_ascii=False)
+        if node.flow_style:
+            at = node.value[0][0].start_mark.index if node.value else node.start_mark.index + 1
+            suffix = ", " if node.value else ""
+            edits.append((at, json.dumps(key) + ": " + encoded + suffix))
+        else:
+            _require(node.value, "Invalid empty Mihomo YAML mapping")
+            mark = node.value[0][0].start_mark
+            edits.append((mark.index, key + ": " + encoded + "\n" + " " * mark.column))
+
+    def insert_sequence(node, index, value):
+        _require(isinstance(node, yaml.SequenceNode) and index < len(node.value),
+                 "Invalid Mihomo YAML rule sequence")
+        at = node.value[index].start_mark.index
+        encoded = json.dumps(value, ensure_ascii=False)
+        if node.flow_style:
+            edits.append((at, encoded + ", "))
+        else:
+            line = source.rfind("\n", 0, at) + 1
+            prefix = source[line:at]
+            _require(re.fullmatch(r" *- +", prefix), "Unsupported Mihomo YAML rule indentation")
+            edits.append((line, prefix + encoded + "\n"))
+
+    providers = _yaml_entry(root, "rule-providers")
+    if providers is None:
+        insert_mapping(root, "rule-providers", {name: spec})
+    else:
+        insert_mapping(providers, name, spec)
+    document.setdefault("rule-providers", {})[name] = spec
+    rule = f"RULE-SET,{name},{group}"
+    insert_sequence(_yaml_entry(root, "rules"), position, rule)
+    document["rules"].insert(position, rule)
+    if fake_ip:
+        _require(_provider_fake_ip_supported(document), "Fake-IP rule creation requires Mihomo DNS rule mode")
+        filters = document["dns"]["fake-ip-filter"]
+        dns_rule = f"RULE-SET,{name},fake-ip"
+        insert_sequence(_yaml_entry(_yaml_entry(root, "dns"), "fake-ip-filter"), len(filters) - 1, dns_rule)
+        filters.insert(len(filters) - 1, dns_rule)
+    for start, text in sorted(edits, key=lambda edit: edit[0], reverse=True):
+        source = source[:start] + text + source[start:]
+    _require(_yaml_object(source) == document, "Mihomo rule provider edit changed an unrelated setting")
+    return source.encode(), position + 1
+
+
+def _provider_runtime(host, group, config):
+    proxies = _object(_controller_request(host.controller, "GET", "/proxies").get("proxies"))
+    target = _object(proxies.get(group))
+    _require(target.get("type") == {"DIRECT": "Direct", "PROXY": "Fallback", SUBSCRIPTION_GROUP: "Selector"}[group],
+             "Running Mihomo has no matching target for the new rule provider")
+    fallback = None
+    if "PROXY" in _provider_create_groups(config):
+        proxy = _object(proxies.get("PROXY"))
+        _require(proxy.get("type") == "Fallback" and isinstance(proxy.get("all"), list)
+                 and all(isinstance(name, str) for name in proxy["all"]), "Mihomo PROXY fallback is unavailable")
+        fallback = proxy["all"]
+    selections = {name: proxy["now"] for name, proxy in proxies.items()
+                  if isinstance(proxy, dict) and proxy.get("type") == "Selector"
+                  and isinstance(proxy.get("now"), str) and proxy["now"]}
+    return {"fallback": fallback, "selections": selections}
+
+
+def _plan_created_provider(host, args):
+    _require(host.allow_provider_create, "Creating a Mihomo rule provider is outside the host policy")
+    name, group = args["provider"], args["group"]
+    path = _created_provider_path(host, name)
+    if path.parent.exists():
+        directory = path.parent.stat()
+        _require(stat.S_ISDIR(directory.st_mode) and directory.st_uid == os.geteuid()
+                 and stat.S_IMODE(directory.st_mode) == 0o700, "Unsafe managed Mihomo rule provider directory")
+    _require(isinstance(group, str) and group in ("DIRECT", "PROXY", SUBSCRIPTION_GROUP),
+             "Select an approved Mihomo target")
+    _require(("domain" in args) == ("domain_type" in args), "Specify the domain and its type together")
+    rule = _domain_rule(args) if "domain" in args else ""
+    fake_ip = args.get("fake_ip", False)
+    _require(type(fake_ip) is bool, "Invalid Fake-IP rule mode")
+    _adopted_live_config(host)
+    original, metadata = _read(host.config)
+    document = _yaml_object(original)
+    _require(group in _provider_create_groups(document), "Mihomo rule provider target does not exist")
+    providers = _object(document.get("rule-providers", {}))
+    all_providers = [*providers.values(), *_object(document.get("proxy-providers", {})).values()]
+    configured_paths = {(host.home / entry["path"]).resolve() for entry in all_providers
+                        if isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"]}
+    _require(name not in providers and name not in host.providers and not path.exists() and not path.is_symlink()
+             and path not in configured_paths and all(item["path"] != path for item in host.providers.values()),
+             "Mihomo rule provider name or path already exists")
+    live_providers = _object(_controller_request(host.controller, "GET", "/providers/rules").get("providers"))
+    _require(name not in live_providers, "Mihomo rule provider already exists in the running configuration")
+    owned, state = _created_provider_state()
+    candidate, position = _provider_create_config(original, name, group, "./" + str(path.relative_to(host.home)), fake_ip)
+    runtime = _provider_runtime(host, group, document)
+    rules = [rule] if rule else []
+    payload = _provider_bytes(rules)
+    transaction = {
+        "kind": "provider", "status": "pending", "name": name, "group": group,
+        "config": _digest(original), "candidate": _digest(candidate), "target": _target_revision(host),
+        "original": base64.b64encode(original).decode("ascii"),
+        "mode": stat.S_IMODE(metadata.st_mode), "uid": metadata.st_uid, "gid": metadata.st_gid,
+        "path": str(path), "payload": _digest(payload), "runtime": runtime,
+        "owned_before": owned, "owned_after": {**owned, name: group},
+        "state_before": state.decode() if state is not None else None,
+        "directory_existed": path.parent.is_dir(),
+    }
+    summary = {"provider": name, "group": group, "rule": rule, "rules": rules, "position": position, "fake_ip": fake_ip}
+    revision = _digest(_json_bytes({"intent": summary, "transaction": transaction}))
+    return {"revision": revision, "summary": summary}, candidate, payload, transaction
+
+
+def _set_created_provider_state(raw):
+    path = STATE_DIR / "created-rule-providers.json"
+    if raw is None:
+        path.unlink(missing_ok=True)
+        _sync_dir(STATE_DIR)
+    else:
+        _write(path, raw)
+
+
+def _check_created_provider_rollback(host, transaction, *, pending):
+    _require(host.allow_provider_create and _target_revision(host) == transaction["target"],
+             "Mihomo rule provider rollback refused after target drift")
+    path = _created_provider_path(host, transaction["name"])
+    _require(str(path) == transaction["path"], "Mihomo rule provider rollback refused after path drift")
+    before, after = transaction["config"], transaction["candidate"]
+    current, metadata = _read(host.config)
+    _require(_digest(current) in ({before, after} if pending else {after})
+             and (stat.S_IMODE(metadata.st_mode), metadata.st_uid, metadata.st_gid) ==
+             (transaction["mode"], transaction["uid"], transaction["gid"]),
+             "Mihomo rule provider rollback refused after configuration drift")
+    _, state = _created_provider_state()
+    previous = transaction["state_before"]
+    previous = previous.encode() if previous is not None else None
+    committed = _json_bytes(transaction["owned_after"])
+    _require(state in ({previous, committed} if pending else {committed}),
+             "Mihomo rule provider rollback refused after inventory drift")
+    try:
+        rule, rule_metadata = _read(path, private=True)
+    except FileNotFoundError:
+        _require(pending, "Mihomo rule provider is missing")
+    else:
+        _require(_digest(rule) == transaction["payload"],
+                 "Roll back changes to the created Mihomo rule list first")
+        if transaction["status"] == "pending" and _digest(current) == before and state == previous:
+            _require(_file_identity(rule_metadata) == transaction.get("file_identity"),
+                     "Mihomo provider creation never claimed the pending rule list")
+    if not pending:
+        runtime = _provider_runtime(host, transaction["group"], _yaml_object(current))
+        _require(runtime == transaction["runtime"], "Mihomo rule provider rollback refused after exit selection drift")
+    return path, _digest(current)
+
+
+def _reload_created_provider(host, transaction):
+    _adopted_live_config(host)
+    _controller_request(host.controller, "PUT", "/configs?force=false", b"{}")
+    config = _yaml_object(_host_config(host))
+    runtime = _provider_runtime(host, transaction["group"], config)
+    expected = transaction["runtime"]
+    _require(runtime["fallback"] == expected["fallback"], "Mihomo PROXY fallback did not preserve its original order")
+    for name, choice in expected["selections"].items():
+        if runtime["selections"].get(name) != choice:
+            path = "/proxies/" + urllib.parse.quote(name, safe="")
+            _controller_request(host.controller, "PUT", path, _json_bytes({"name": choice}))
+    _require(_provider_runtime(host, transaction["group"], config) == expected,
+             "Mihomo selector choices did not survive the rule provider reload")
+
+
+def _file_identity(info):
+    return [info.st_dev, info.st_ino]
+
+
+def _remove_created_provider_directory(path, identity):
+    if identity is None or not path.is_dir() or _file_identity(path.lstat()) != identity or any(path.iterdir()):
+        return
+    path.rmdir()
+    _sync_dir(path.parent)
+
+
+def _restore_created_provider(host, transaction):
+    path, checksum = _check_created_provider_rollback(host, transaction, pending=True)
+    original = base64.b64decode(transaction["original"], validate=True)
+    _require(_digest(original) == transaction["config"], "Invalid Mihomo rule provider configuration backup")
+    previous = transaction["state_before"]
+    previous = previous.encode() if previous is not None else None
+    if (transaction["status"] == "pending" and checksum == transaction["config"]
+            and _created_provider_state()[1] == previous):
+        providers = _object(_controller_request(host.controller, "GET", "/providers/rules").get("providers"))
+        if transaction["name"] not in providers:
+            path.unlink(missing_ok=True)
+            if path.parent.is_dir():
+                _sync_dir(path.parent)
+            _remove_created_provider_directory(path.parent, transaction.get("directory_identity"))
+            return
+    if checksum != transaction["config"]:
+        _write(host.config, original, transaction["mode"], (transaction["uid"], transaction["gid"]))
+    _set_created_provider_state(previous)
+    path.unlink(missing_ok=True)
+    if path.parent.is_dir():
+        _sync_dir(path.parent)
+    _remove_created_provider_directory(path.parent, transaction.get("directory_identity"))
+    _validate_config(host.binary, host.config, host.home)
+    _reload_created_provider(host, transaction)
+    providers = _object(_controller_request(host.controller, "GET", "/providers/rules").get("providers"))
+    _require(transaction["name"] not in providers, "Mihomo did not remove the rolled-back rule provider")
+
+
+def _apply_created_provider(host, args):
+    plan, candidate, payload, transaction = _plan_created_provider(host, args)
+    _require(args["revision"] == plan["revision"], "Mihomo rule provider preview is stale")
+    path = Path(transaction["path"])
+    _validate_config(host.binary, host.config, host.home)
+    transaction["token"] = secrets.token_hex(16)
+    _store_transaction(transaction, begin=True)
+    commit_started = False
+    try:
+        if not transaction["directory_existed"]:
+            path.parent.mkdir(mode=0o700)
+            transaction["directory_identity"] = _file_identity(path.parent.lstat())
+            _store_transaction(transaction)
+        info = path.parent.stat()
+        _require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700,
+                 "Unsafe managed Mihomo rule provider directory")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        with os.fdopen(os.open(path, flags, 0o600), "wb") as destination:
+            transaction["file_identity"] = _file_identity(os.fstat(destination.fileno()))
+            _store_transaction(transaction)
+            destination.write(payload)
+            destination.flush()
+            os.fsync(destination.fileno())
+        _sync_dir(path.parent)
+        with tempfile.TemporaryDirectory(prefix=".nx-rule-validation-", dir=host.config.parent) as stage:
+            temporary = Path(stage) / "config.yaml"
+            _write(temporary, candidate)
+            _validate_config(host.binary, temporary, host.home)
+        _require(_digest(_host_config(host)) == transaction["config"] and
+                 _created_provider_state()[0] == transaction["owned_before"] and
+                 _provider_runtime(host, transaction["group"], _yaml_object(_host_config(host))) == transaction["runtime"],
+                 "Mihomo configuration changed during rule provider creation")
+        commit_started = True
+        _write(host.config, candidate, transaction["mode"], (transaction["uid"], transaction["gid"]))
+        _set_created_provider_state(_json_bytes(transaction["owned_after"]))
+        _reload_created_provider(host, transaction)
+        _check_runtime(host.controller, transaction["name"], {"group": transaction["group"]}, len(plan["summary"]["rules"]))
+    except (ValueError, OSError) as error:
+        try:
+            if commit_started:
+                _restore_created_provider(host, transaction)
+            else:
+                if "file_identity" in transaction:
+                    info = path.lstat()
+                    _require(stat.S_ISREG(info.st_mode) and _file_identity(info) == transaction["file_identity"],
+                             "Pending Mihomo rule provider no longer belongs to this operation")
+                    path.unlink()
+                    _sync_dir(path.parent)
+                _remove_created_provider_directory(path.parent, transaction.get("directory_identity"))
+            _finish_transaction(transaction, "rolled_back")
+        except (ValueError, OSError) as rollback_error:
+            raise MihomoRecoveryError("Mihomo rule provider creation failed; rollback needs recovery",
+                                      transaction["token"]) from rollback_error
+        raise ValueError("Mihomo rule provider creation failed; previous configuration restored") from error
+    _finish_transaction(transaction, "applied")
+    return {"token": transaction["token"], "revision": transaction["candidate"], "changed": True}
 
 
 def _check_install_platform():
@@ -1846,6 +2223,8 @@ def _recover(policy):
                 _restore_rules(_Host(policy), transaction)
             elif transaction["kind"] == "subscription":
                 _restore_subscriptions(_Host(policy), transaction)
+            elif transaction["kind"] == "provider":
+                _restore_created_provider(_Host(policy), transaction)
             else:
                 _restore_install(transaction, pending=True)
             _finish_transaction(transaction, "rolled_back")
@@ -1864,6 +2243,8 @@ def _rollback(host, args):
         _rollback_rule_files(host, transaction, allow_restored=False)
     elif transaction["kind"] == "subscription":
         _check_subscription_rollback(host, transaction, allow_restored=False)
+    elif transaction["kind"] == "provider":
+        _check_created_provider_rollback(host, transaction, pending=False)
     else:
         _require(host.managed, "No managed Mihomo installation to roll back")
         _require(not host.subscription_state["subscriptions"], "Mihomo uninstall refused after subscription changes")
@@ -1878,6 +2259,8 @@ def _rollback(host, args):
             _restore_rules(host, transaction)
         elif transaction["kind"] == "subscription":
             _restore_subscriptions(host, transaction)
+        elif transaction["kind"] == "provider":
+            _restore_created_provider(host, transaction)
         else:
             _restore_install(transaction)
         _finish_transaction(transaction, "rolled_back")
@@ -1952,13 +2335,21 @@ def handle(op, args, policy):
     _require(isinstance(op, str) and op in OPERATIONS, "Unsupported Mihomo operation")
     _require(isinstance(args, dict), "Invalid Mihomo arguments")
     required = set(OPERATIONS[op])
-    optional = {"name", "url", "route", "group", "exit"} if op.startswith("mihomo.subscription.") else set()
+    optional = set()
+    if op.startswith("mihomo.subscription."):
+        optional = {"name", "url", "route", "group", "exit"}
+    elif op.startswith("mihomo.provider."):
+        optional = {"domain", "domain_type", "fake_ip"}
     _require(required <= set(args) <= required | optional, "Invalid Mihomo arguments")
     try:
         if op == "mihomo.inventory":
             return _inventory(_Host(policy))
         if op == "mihomo.rules.preview":
             return _plan_rules(_Host(policy), args)[0]
+        if op == "mihomo.domain.preview":
+            return _plan_rules(_Host(policy), args, append_domain=True)[0]
+        if op == "mihomo.provider.preview":
+            return _plan_created_provider(_Host(policy), args)[0]
         if op == "mihomo.install.preview":
             return _plan_install(_Host(policy))
         if op == "mihomo.probe":
@@ -1971,6 +2362,10 @@ def handle(op, args, policy):
             host = _Host(policy)
             if op == "mihomo.rules.apply":
                 return _apply_rules(host, args)
+            if op == "mihomo.domain.apply":
+                return _apply_rules(host, args, append_domain=True)
+            if op == "mihomo.provider.apply":
+                return _apply_created_provider(host, args)
             if op == "mihomo.install.apply":
                 return _apply_install(host, args)
             if op == "mihomo.subscription.apply":

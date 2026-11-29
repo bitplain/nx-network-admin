@@ -61,10 +61,12 @@
           <header class="section-header">
             <div>
               <h1 id="title-mihomo">Mihomo</h1>
-              <p>VPN-подписки, поставщики правил и проверка маршрута.</p>
+              <p>Списки правил, VPN-подписки и проверка маршрута.</p>
             </div>
             <div class="actions">
               <button class="button quiet" type="button" id="open-probe" disabled hidden>Проверить домен</button>
+              <button class="button quiet" type="button" data-operation="mihomo.provider" disabled hidden>Создать список правил</button>
+              <button class="button primary" type="button" data-operation="mihomo.domain" disabled hidden>Добавить домен</button>
               <button class="button primary" type="button" data-operation="mihomo.install" disabled hidden>Установить Mihomo</button>
             </div>
           </header>
@@ -252,7 +254,7 @@
       <form id="probe-form">
         <div class="form-grid">
           <label>Узел<select name="host" id="probe-host" required></select></label>
-          <label>Поставщик правил<select name="provider" id="probe-provider" required><option value="">Выберите поставщика</option></select></label>
+          <label>Список правил<select name="provider" id="probe-provider" required><option value="">Выберите список</option></select></label>
           <label class="span-all">Домен<input name="domain" type="text" placeholder="example.com" maxlength="253" autocomplete="off" spellcheck="false" required></label>
         </div>
         <p class="notice danger" id="probe-error" role="alert" hidden></p>

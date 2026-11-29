@@ -59,7 +59,7 @@ func (c *controller) verifyVIPProposal(ctx context.Context, p proposal) error {
 		if p.Interface != c.clusterConfig().Interface {
 			return errors.New("Выберите интерфейс WireGuard подключённой пары")
 		}
-	case "mihomo.rules", "mihomo.subscription":
+	case "mihomo.rules", "mihomo.domain", "mihomo.provider", "mihomo.subscription":
 	default:
 		return errors.New("Эта операция недоступна для готового кластера через VIP")
 	}

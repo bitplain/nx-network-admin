@@ -160,7 +160,9 @@ func callAgent(ctx context.Context, h host, op string, args map[string]any, dest
 		limit = 4 * time.Minute
 	} else if op == "cluster.ha.rollback" {
 		limit = 45 * time.Second
-	} else if op == "mihomo.rules.apply" || op == "mihomo.rollback" || op == "mihomo.subscription.apply" ||
+	} else if op == "mihomo.rules.apply" || op == "mihomo.domain.apply" ||
+		op == "mihomo.provider.apply" || op == "mihomo.provider.preview" ||
+		op == "mihomo.rollback" || op == "mihomo.subscription.apply" ||
 		op == "mihomo.subscription.preview" || op == "gateway.apply" || op == "gateway.rollback" {
 		limit = 90 * time.Second
 	} else if strings.HasPrefix(op, "cluster.") && op != "cluster.inspect" {

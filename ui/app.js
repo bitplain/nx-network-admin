@@ -15,6 +15,8 @@ const operations = {
   gateway: "Направить WireGuard через Mihomo",
   "mihomo.install": "Установить Mihomo",
   "mihomo.rules": "Изменить правила Mihomo",
+  "mihomo.domain": "Добавить домен",
+  "mihomo.provider": "Создать список правил",
   "mihomo.subscription": "Управление VPN-подписками",
   "cluster.adopt": "Подключение готового кластера",
   "cluster.create": "Создание кластера",
@@ -999,9 +1001,9 @@ function renderMihomo() {
       article.append(empty(message));
       return article;
     }
-    const columns = ["Поставщик правил", "Группа", "Ревизия", "Последняя проверка"];
+    const columns = ["Список правил", "Группа", "Ревизия", "Последняя проверка"];
     if (state.readOnly === false) columns.push("Действия");
-    const [scroll, body] = makeTable(columns, "Поставщики Mihomo, " + hostName(host.id));
+    const [scroll, body] = makeTable(columns, "Списки правил Mihomo, " + hostName(host.id));
     for (const provider of providers) {
       const row = body.insertRow();
       const name = element("td", "provider-cell");
@@ -1137,7 +1139,22 @@ async function refresh() {
   });
 }
 
-const clusterWriteKinds = new Set(["wg.peer", "wg.revoke", "mihomo.rules", "mihomo.subscription"]);
+const clusterWriteKinds = new Set(["wg.peer", "wg.revoke", "mihomo.rules", "mihomo.domain", "mihomo.provider", "mihomo.subscription"]);
+
+function sharedRuleProviders(hosts) {
+  const sets = hosts.map((id) => values(inventory(id).mihomo?.providers)
+    .filter((item) => item.editable !== false && Array.isArray(item.rules)));
+  const [first = [], ...others] = sets;
+  return first.filter((provider) => others.every((providers) => providers.some(
+    (item) => item.name === provider.name && item.group === provider.group)));
+}
+
+function sharedProviderGroups(hosts) {
+  return hosts.length ? ["DIRECT", "PROXY", "NX-VPN"].filter((group) => hosts.every((id) => {
+    const mihomo = inventory(id).mihomo;
+    return mihomo?.provider_creation_enabled === true && values(mihomo.provider_create_groups).includes(group);
+  })) : [];
+}
 
 function eligibleHosts(kind) {
   if (state.readOnly !== false || (state.clusterWrites && !clusterWriteKinds.has(kind))) return [];
@@ -1151,6 +1168,8 @@ function eligibleHosts(kind) {
       case "gateway": return data.gateway?.supported === true && data.gateway.status === "disabled" && gatewayInterfaces(id).length > 0;
       case "mihomo.install": return data.mihomo?.installed === false;
       case "mihomo.rules": return data.mihomo?.installed === true;
+      case "mihomo.domain": return data.mihomo?.installed === true && sharedRuleProviders([id]).length > 0;
+      case "mihomo.provider": return data.mihomo?.installed === true && sharedProviderGroups([id]).length > 0;
       case "mihomo.subscription": return data.mihomo?.installed === true && data.mihomo.subscriptions_managed === true;
       default: return false;
     }
@@ -1238,6 +1257,10 @@ function targetChoices(kind, id = "", provider = null) {
   if (kind === "mihomo.rules" && cluster.hosts.includes(id) && cluster.hosts.every((hostId) =>
     values(inventory(hostId).mihomo?.providers).some((item) => item.name === provider?.name && item.editable !== false && Array.isArray(item.rules)))) {
     choices.push(pair);
+  }
+  if ((kind === "mihomo.domain" && sharedRuleProviders(cluster.hosts).length) ||
+      (kind === "mihomo.provider" && sharedProviderGroups(cluster.hosts).length)) {
+    choices.unshift(pair);
   }
   if (kind === "mihomo.subscription" && cluster.hosts.includes(id) && cluster.hosts.every((hostId) => {
     const mihomo = inventory(hostId).mihomo;
@@ -1349,6 +1372,67 @@ function ruleFields(rules) {
   return group;
 }
 
+function ruleChoice(id, name, title, choices = [], placeholder) {
+  const label = element("label", "span-all");
+  const control = element("select");
+  control.id = id;
+  control.name = name;
+  control.required = true;
+  selectOptions(control, choices, placeholder);
+  label.append(element("span", "", title), control);
+  return label;
+}
+
+function ruleChangeFields(kind) {
+  const create = kind === "mihomo.provider";
+  const fields = create ? [
+    textField({ name: "provider", label: "Имя списка", required: true, maxLength: 32, full: true,
+      pattern: "[a-z0-9][a-z0-9_\\-]{0,31}", placeholder: "my-vpn-domains",
+      help: "Строчные латинские буквы, цифры, дефис и подчёркивание." }),
+    ruleChoice("rule-change-group", "group", "Куда направлять трафик"),
+  ] : [ruleChoice("rule-change-provider", "provider", "Список правил")];
+  fields.push(textField({ name: "domain", label: create ? "Первый домен (необязательно)" : "Домен", required: !create,
+    maxLength: 254, placeholder: "example.com", full: true, help: "Имя без схемы, порта и пути." }));
+  fields.push(ruleChoice("rule-change-domain-type", "domain_type", "Совпадение", [
+    ["DOMAIN", "Только указанный домен"], ["DOMAIN-SUFFIX", "Домен и его поддомены"],
+  ]));
+  if (create) {
+    const container = element("div", "span-all check-list");
+    container.id = "rule-change-fake-ip-field";
+    container.hidden = true;
+    const flag = element("input");
+    flag.type = "checkbox";
+    flag.name = "fake_ip";
+    flag.id = "rule-change-fake-ip";
+    flag.disabled = true;
+    const label = element("label");
+    label.append(flag, element("span", "", "Выдавать Fake-IP для доменов списка"));
+    container.append(label);
+    fields.push(container);
+  }
+  return fields;
+}
+
+function renderPlanRuleChoices() {
+  const hosts = checkedHosts();
+  if (state.operation === "mihomo.domain") {
+    const control = get("rule-change-provider");
+    if (!control) return;
+    const options = sharedRuleProviders(hosts).map((provider) => [provider.name, provider.name + " → " + provider.group]);
+    selectOptions(control, options, "Выберите список");
+  }
+  if (state.operation === "mihomo.provider") {
+    const control = get("rule-change-group");
+    if (!control) return;
+    selectOptions(control, sharedProviderGroups(hosts).map((name) => [name, name]), "Выберите группу");
+    const available = hosts.length > 0 && hosts.every((id) => inventory(id).mihomo?.provider_create_fake_ip === true);
+    const flag = get("rule-change-fake-ip");
+    get("rule-change-fake-ip-field").hidden = !available;
+    flag.disabled = !available;
+    if (!available) flag.checked = false;
+  }
+}
+
 function subscriptionFields(action, name, mihomo) {
   const hiddenAction = element("input");
   hiddenAction.type = "hidden";
@@ -1438,6 +1522,7 @@ function openOperation(kind, id = "", details = null) {
     control.addEventListener("change", () => {
       notice("editor-error");
       renderPlanInterfaces();
+      renderPlanRuleChoices();
     });
     return label;
   });
@@ -1453,13 +1538,15 @@ function openOperation(kind, id = "", details = null) {
   if (kind === "gateway") fields = [interfaceSelect()];
   if (kind === "mihomo.rules" && details) {
     fields = [
-      textField({ name: "provider", label: "Поставщик правил", value: details.name, readOnly: true, full: true }),
+      textField({ name: "provider", label: "Список правил", value: details.name, readOnly: true, full: true }),
       ruleFields(values(details.rules)),
     ];
   }
+  if (kind === "mihomo.domain" || kind === "mihomo.provider") fields = ruleChangeFields(kind);
   if (subscription) fields = subscriptionFields(details.action, details.name, inventory(id).mihomo);
   get("plan-fields").replaceChildren(...fields);
   renderPlanInterfaces();
+  renderPlanRuleChoices();
   get("editor").showModal();
 }
 
@@ -1486,6 +1573,18 @@ function readPlan() {
   if (kind === "mihomo.rules") {
     plan.provider = read("provider");
     plan.rules = input.getAll("rule").flatMap(splitRules);
+  }
+  if (kind === "mihomo.domain" || kind === "mihomo.provider") {
+    plan.provider = read("provider");
+    const domain = read("domain");
+    if (kind === "mihomo.domain" || domain) {
+      plan.domain = domain;
+      plan.domain_type = read("domain_type");
+    }
+    if (kind === "mihomo.provider") {
+      plan.group = read("group");
+      if (input.has("fake_ip")) plan.fake_ip = true;
+    }
   }
   if (kind === "mihomo.subscription") {
     plan.action = read("action");
@@ -1543,7 +1642,9 @@ const labels = {
   present: "Клиент найден на узле",
   addresses: "Адреса",
   allowed_ips: "Allowed IPs",
-  provider: "Поставщик правил",
+  provider: "Список правил",
+  position: "Позиция в правилах",
+  fake_ip: "Fake-IP",
   rules: "Правила",
   backup: "Резервная копия",
   hosts: "Узлы",
@@ -1633,6 +1734,19 @@ function renderPreview(plan, request) {
         [groups.length ? "Доступность выходов в группах" : "Маршрут управляемых правил", Object.hasOwn(routes, route) ? routes[route] : ""],
         ["Подписок после применения", Number.isInteger(subscription_count) ? subscription_count : null],
       ]));
+    } else if (request.kind === "mihomo.domain" || request.kind === "mihomo.provider") {
+      const proposed = host.summary || {};
+      const details = [
+        ["Список правил", proposed.provider],
+        ["Группа Mihomo", proposed.group],
+        ["Правило", proposed.rule],
+        ["Позиция в правилах", proposed.position],
+        ["Fake-IP", typeof proposed.fake_ip === "boolean" ? proposed.fake_ip : null],
+      ];
+      item.append(detailList(details));
+      if (request.kind === "mihomo.domain" && !values(proposed.added).length) {
+        item.append(element("p", "muted", "Правило уже есть в списке."));
+      }
     } else if (host.summary) {
       item.append(detailBlock(host.summary));
     }
@@ -1820,7 +1934,7 @@ function renderProbeProviders() {
   const host = get("probe-host").value;
   const providers = values(inventory(host).mihomo?.providers);
   const select = get("probe-provider");
-  selectOptions(select, providers.map((provider) => [provider.name, provider.name]), "Выберите поставщика");
+  selectOptions(select, providers.map((provider) => [provider.name, provider.name]), "Выберите список");
   if (!select.value && providers.length === 1) select.value = providers[0].name;
 }
 

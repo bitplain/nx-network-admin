@@ -145,6 +145,219 @@ class MihomoTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "loopback"):
             self.preview(["DOMAIN,example.net"])
 
+    def test_domain_appends_without_normalizing_or_deduplicating_existing_rules(self):
+        previous = ["DOMAIN,grok.com", "DOMAIN-REGEX,^example[.]net$", "DOMAIN,grok.com"]
+        original = mihomo._provider_bytes(previous)
+        self.provider.write_bytes(original)
+        self.runtime = list(previous)
+        args = {"provider": "grok", "domain": "Example.COM.", "domain_type": "DOMAIN-SUFFIX"}
+        plan = mihomo.handle("mihomo.domain.preview", args, self.policy)
+        self.assertEqual(plan["summary"]["added"], ["DOMAIN-SUFFIX,example.com"])
+        self.assertEqual(plan["summary"]["removed"], [])
+        self.assertEqual(self.provider.read_bytes(), original)
+        receipt = mihomo.handle("mihomo.domain.apply", {**args, "revision": plan["revision"]}, self.policy)
+        self.assertEqual(self.runtime, [*previous, "DOMAIN-SUFFIX,example.com"])
+        with self.assertRaisesRegex(ValueError, "stale"):
+            mihomo.handle("mihomo.domain.apply", {**args, "revision": plan["revision"]}, self.policy)
+        mihomo.handle("mihomo.rollback", {"token": receipt["token"]}, self.policy)
+        self.assertEqual(self.provider.read_bytes(), original)
+
+    def test_domain_append_recognizes_existing_canonical_equivalent(self):
+        self.provider.write_bytes(mihomo._provider_bytes(["domain,GroK.COM."]))
+        self.runtime = ["domain,GroK.COM."]
+        args = {"provider": "grok", "domain": "grok.com", "domain_type": "DOMAIN"}
+        plan = mihomo.handle("mihomo.domain.preview", args, self.policy)
+        self.assertEqual(plan["summary"]["added"], [])
+        self.assertEqual(plan["summary"]["rules"], self.runtime)
+        self.assertFalse(mihomo.handle("mihomo.domain.apply", {
+            **args, "revision": plan["revision"],
+        }, self.policy)["changed"])
+
+
+class CreatedMihomoRuleProviderTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name).resolve()
+        self.config = self.home / "config.yaml"
+        self.binary = self.home / "mihomo"
+        self.binary.touch()
+        self.original = b"""# Existing gateway with operator comments
+mode: rule
+tun:
+  enable: true
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter-mode: rule
+  fake-ip-filter:
+    - DOMAIN,special.test,real-ip
+    - MATCH,real-ip
+proxy-groups:
+  - name: PROXY # preserve the exit order
+    type: fallback
+    proxies: [wan1, wan2]
+  - {name: NX-VPN, type: select, proxies: [PROXY]}
+rules:
+  - DOMAIN,special.test,PROXY
+  - MATCH,DIRECT
+"""
+        self.config.write_bytes(self.original)
+        self.state = self.home / "state"
+        self.live = yaml.safe_load(self.original)
+        self.runtime = {}
+        self.fail_reloads = 0
+        self.reload_count = 0
+        self.selected = "PROXY"
+        self.policy = {"config": str(self.config), "binary": str(self.binary),
+                       "controller": {"address": "127.0.0.1:9090"}, "allow_rule_provider_create": True}
+        self.proposal = {"provider": "via-nx", "group": "NX-VPN",
+                         "domain": "one.example", "domain_type": "DOMAIN", "fake_ip": True}
+        self.path = self.home / "nx-network-admin-rules" / "via-nx.yaml"
+        for replacement in (patch.object(mihomo, "STATE_DIR", self.state),
+                            patch.object(mihomo, "_adopted_live_config"),
+                            patch.object(mihomo, "_validate_config"),
+                            patch.object(mihomo, "_version", return_value="v1.19.34"),
+                            patch.object(mihomo, "_controller_request", side_effect=self.controller)):
+            replacement.start()
+            self.addCleanup(replacement.stop)
+
+    def controller(self, _controller, method, path, body=None):
+        if (method, path) == ("GET", "/proxies"):
+            return {"proxies": {"DIRECT": {"type": "Direct"},
+                                "PROXY": {"type": "Fallback", "all": ["wan1", "wan2"]},
+                                "NX-VPN": {"type": "Selector", "now": self.selected}}}
+        if (method, path) == ("GET", "/providers/rules"):
+            return {"providers": {name: {"vehicleType": "File", "behavior": "Classical", "ruleCount": len(rules)}
+                                  for name, rules in self.runtime.items()}}
+        if (method, path) == ("GET", "/rules"):
+            rows = [rule.split(",") for rule in self.live["rules"] if rule.startswith("RULE-SET,")]
+            return {"rules": [{"type": "RuleSet", "payload": name, "proxy": group} for _, name, group in rows]}
+        if (method, path) == ("PUT", "/configs?force=false"):
+            self.reload_count += 1
+            self.live = yaml.safe_load(self.config.read_bytes())
+            self.runtime = {name: yaml.safe_load((self.home / entry["path"]).read_bytes())["payload"]
+                            for name, entry in self.live.get("rule-providers", {}).items()}
+            if self.fail_reloads:
+                self.fail_reloads -= 1
+                raise ValueError("Mihomo reload failed")
+            return None
+        if (method, path) == ("PUT", "/providers/rules/via-nx"):
+            self.runtime["via-nx"] = yaml.safe_load(self.path.read_bytes())["payload"]
+            return None
+        self.fail(f"Unexpected controller request {method} {path}")
+
+    def plan(self, **changes):
+        return mihomo.handle("mihomo.provider.preview", {**self.proposal, **changes}, self.policy)
+
+    def create(self):
+        plan = self.plan()
+        self.assertEqual(plan["summary"]["position"], 2)
+        self.assertEqual(self.config.read_bytes(), self.original)
+        self.assertFalse(self.path.exists())
+        return mihomo.handle("mihomo.provider.apply", {
+            **self.proposal, "revision": plan["revision"],
+        }, self.policy)
+
+    def rollback(self, receipt):
+        return mihomo.handle("mihomo.rollback", {"token": receipt["token"]}, self.policy)
+
+    def test_create_append_then_rollback_preserves_existing_yaml_and_runtime(self):
+        original = yaml.safe_load(self.original)
+        receipt = self.create()
+        created = yaml.safe_load(self.config.read_bytes())
+        self.assertEqual(created["proxy-groups"], original["proxy-groups"])
+        self.assertEqual(created["tun"], original["tun"])
+        self.assertEqual(created["rules"], ["DOMAIN,special.test,PROXY", "RULE-SET,via-nx,NX-VPN", "MATCH,DIRECT"])
+        self.assertEqual(created["dns"]["fake-ip-filter"], [
+            "DOMAIN,special.test,real-ip", "RULE-SET,via-nx,fake-ip", "MATCH,real-ip",
+        ])
+        self.assertIn(b"name: PROXY # preserve the exit order", self.config.read_bytes())
+        inventory = mihomo.handle("mihomo.inventory", {}, self.policy)
+        self.assertEqual(inventory["provider_create_groups"], ["DIRECT", "PROXY", "NX-VPN"])
+        self.assertTrue(inventory["provider_create_fake_ip"])
+        self.assertEqual(inventory["providers"][0]["rules"], ["DOMAIN,one.example"])
+        add = {"provider": "via-nx", "domain": "two.example", "domain_type": "DOMAIN-SUFFIX"}
+        preview = mihomo.handle("mihomo.domain.preview", add, self.policy)
+        appended = mihomo.handle("mihomo.domain.apply", {**add, "revision": preview["revision"]}, self.policy)
+        self.assertEqual(self.runtime["via-nx"], ["DOMAIN,one.example", "DOMAIN-SUFFIX,two.example"])
+        with self.assertRaisesRegex(ValueError, "Roll back changes"):
+            self.rollback(receipt)
+        self.assertTrue(self.rollback(appended)["rolled_back"])
+        self.assertTrue(self.rollback(receipt)["rolled_back"])
+        self.assertEqual(self.live, original)
+        self.assertEqual(self.config.read_bytes(), self.original)
+        self.assertFalse(self.path.exists())
+        self.assertFalse((self.state / "created-rule-providers.json").exists())
+
+    def test_create_rejects_existing_name_unknown_target_and_disabled_policy(self):
+        with self.assertRaisesRegex(ValueError, "approved Mihomo target"):
+            self.plan(group="other")
+        self.path.parent.mkdir(mode=0o700)
+        self.path.write_bytes(b"payload: []\n")
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.plan()
+        self.assertEqual(self.config.read_bytes(), self.original)
+        self.policy["allow_rule_provider_create"] = False
+        with self.assertRaisesRegex(ValueError, "outside the host policy"):
+            self.plan()
+
+    def test_failed_reload_automatically_restores_original_config(self):
+        self.fail_reloads = 1
+        with self.assertRaisesRegex(ValueError, "previous configuration restored"):
+            self.create()
+        self.assertEqual(self.config.read_bytes(), self.original)
+        self.assertFalse(self.path.exists())
+        self.assertFalse((self.state / "created-rule-providers.json").exists())
+        self.assertEqual(self.runtime, {})
+
+    def test_unapproved_provider_names_cannot_share_created_provider_path(self):
+        for key in ("rule-providers", "proxy-providers"):
+            with self.subTest(key=key):
+                document = yaml.safe_load(self.original)
+                document[key] = {"operator": {"path": "./nx-network-admin-rules/../nx-network-admin-rules/via-nx.yaml"}}
+                self.config.write_bytes(yaml.safe_dump(document).encode())
+                with self.assertRaisesRegex(ValueError, "already exists"):
+                    self.plan()
+        self.assertFalse(self.path.exists())
+
+    def test_disabled_dns_cannot_be_offered_as_a_fake_ip_rule_target(self):
+        self.config.write_bytes(self.original.replace(b"  enable: true\n  enhanced-mode", b"  enable: false\n  enhanced-mode"))
+        inventory = mihomo.handle("mihomo.inventory", {}, self.policy)
+        self.assertFalse(inventory["provider_create_fake_ip"])
+        with self.assertRaisesRegex(ValueError, "DNS rule mode"):
+            self.plan()
+
+    def test_competing_file_with_same_payload_is_not_removed(self):
+        self.path.parent.mkdir(mode=0o700)
+        original_store = mihomo._store_transaction
+        expected = mihomo._provider_bytes(["DOMAIN,one.example"])
+
+        def store(transaction, *, begin=False):
+            original_store(transaction, begin=begin)
+            if begin:
+                self.path.write_bytes(expected)
+
+        with patch.object(mihomo, "_store_transaction", side_effect=store):
+            with self.assertRaisesRegex(ValueError, "previous configuration restored"):
+                self.create()
+        self.assertEqual(self.path.read_bytes(), expected)
+        self.assertEqual(self.config.read_bytes(), self.original)
+        self.assertEqual(self.reload_count, 0)
+
+    def test_precommit_selector_drift_is_not_reverted(self):
+        def validate(_binary, config, _home):
+            if config.parent.name.startswith(".nx-rule-validation-"):
+                self.selected = "[NX external] other"
+
+        with patch.object(mihomo, "_validate_config", side_effect=validate):
+            with self.assertRaisesRegex(ValueError, "previous configuration restored"):
+                self.create()
+        self.assertEqual(self.selected, "[NX external] other")
+        self.assertEqual(self.reload_count, 0)
+        self.assertEqual(self.config.read_bytes(), self.original)
+        self.assertFalse(self.path.exists())
+
 
 class ExistingMihomoSubscriptionsTest(unittest.TestCase):
     def setUp(self):

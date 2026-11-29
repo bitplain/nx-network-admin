@@ -28,6 +28,7 @@ var (
 	subscriptionStatePattern     = regexp.MustCompile(`^[a-f0-9]{64}$`)
 	subscriptionGroupPattern     = regexp.MustCompile(`^[^,\x00-\x1f\x7f]{1,128}$`)
 	subscriptionExitLabelPattern = regexp.MustCompile(`^[A-Za-z0-9]+ [1-9][0-9]?$`)
+	mihomoDomainLabel            = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
 	errBusy                      = errors.New("Дождитесь завершения текущей операции")
 )
 
@@ -45,6 +46,9 @@ type proposal struct {
 	Port         int      `json:"port,omitempty"`
 	Provider     string   `json:"provider,omitempty"`
 	Rules        []string `json:"rules,omitempty"`
+	Domain       string   `json:"domain,omitempty"`
+	DomainType   string   `json:"domain_type,omitempty"`
+	FakeIP       bool     `json:"fake_ip,omitempty"`
 	Action       string   `json:"action,omitempty"`
 	URL          string   `json:"url,omitempty"`
 	Route        string   `json:"route,omitempty"`
@@ -113,6 +117,65 @@ type wgRevokeSummary struct {
 	Present   *bool    `json:"present"`
 	Name      string   `json:"name,omitempty"`
 	Allowed   []string `json:"allowed_ips"`
+}
+
+type mihomoRuleChangeSummary struct {
+	Provider string   `json:"provider"`
+	Group    string   `json:"group"`
+	Rule     string   `json:"rule,omitempty"`
+	Position int      `json:"position,omitempty"`
+	FakeIP   *bool    `json:"fake_ip,omitempty"`
+	Added    []string `json:"added,omitempty"`
+	Removed  []string `json:"removed,omitempty"`
+}
+
+func canonicalMihomoDomain(value string) (string, error) {
+	name := strings.TrimSuffix(value, ".")
+	labels := strings.Split(name, ".")
+	invalidDomain := errors.New("Укажите имя домена без схемы, порта и пути")
+	if len(name) > 253 || strings.Trim(labels[len(labels)-1], "0123456789") == "" {
+		return "", invalidDomain
+	}
+	for _, label := range labels {
+		if !mihomoDomainLabel.MatchString(label) {
+			return "", invalidDomain
+		}
+	}
+	return strings.ToLower(name), nil
+}
+
+func prepareMihomoRuleChange(p proposal, args map[string]any) (string, error) {
+	if !idPattern.MatchString(p.Provider) || p.Rules != nil {
+		return "", errors.New("Укажите допустимое имя списка правил")
+	}
+	args["provider"] = p.Provider
+	if p.Kind == "mihomo.domain" {
+		if p.Domain == "" || p.Group != "" || p.FakeIP {
+			return "", errors.New("Укажите домен и существующий список правил")
+		}
+	} else {
+		switch p.Group {
+		case "DIRECT", "PROXY", "NX-VPN":
+			args["group"] = p.Group
+		default:
+			return "", errors.New("Выберите группу DIRECT, PROXY или NX-VPN")
+		}
+		if p.FakeIP {
+			args["fake_ip"] = true
+		}
+	}
+	if p.Domain == "" && p.DomainType == "" {
+		return "", nil
+	}
+	if p.DomainType != "DOMAIN" && p.DomainType != "DOMAIN-SUFFIX" {
+		return "", errors.New("Выберите точный домен или домен с поддоменами")
+	}
+	name, err := canonicalMihomoDomain(p.Domain)
+	if err != nil {
+		return "", err
+	}
+	args["domain"], args["domain_type"] = name, p.DomainType
+	return p.DomainType + "," + name, nil
 }
 
 func revokeSummary(raw json.RawMessage, request map[string]any) (wgRevokeSummary, error) {
@@ -322,6 +385,7 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 		}
 	}
 	order := p.Hosts
+	var expectedRule string
 	switch p.Kind {
 	case "wg.revoke":
 		if !interfaceName.MatchString(p.Interface) || !validKey(p.PublicKey) {
@@ -446,6 +510,23 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 		}
 		out.args["provider"], out.args["rules"] = p.Provider, p.Rules
 		out.Summary = "Обновить список правил " + p.Provider
+	case "mihomo.domain", "mihomo.provider":
+		var err error
+		expectedRule, err = prepareMihomoRuleChange(p, out.args)
+		if err != nil {
+			return out, err
+		}
+		if len(order) == 2 {
+			order, out.active, _, _, err = c.clusterOrder(ctx, order, "")
+			if err != nil {
+				return out, err
+			}
+		}
+		if p.Kind == "mihomo.domain" {
+			out.Summary = "Добавить домен в список " + p.Provider
+		} else {
+			out.Summary = "Создать список правил " + p.Provider
+		}
 	case "mihomo.subscription":
 		if p.Route != "" && p.Route != "direct" && p.Route != "vpn" {
 			return out, errors.New("Укажите допустимый режим подписок")
@@ -507,6 +588,7 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 
 	var revoked *wgRevokeSummary
 	var subscriptionState string
+	var ruleChangeGroup string
 	for _, id := range order {
 		row := hostPreview{ID: id}
 		target, _ := c.lookupHost(id)
@@ -567,6 +649,24 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 			default:
 				summary.Group, summary.ExitLabel = "", ""
 			}
+			row.Summary, _ = json.Marshal(summary)
+		}
+		if p.Kind == "mihomo.domain" || p.Kind == "mihomo.provider" {
+			var summary mihomoRuleChangeSummary
+			if json.Unmarshal(row.Summary, &summary) != nil || summary.Provider != p.Provider ||
+				summary.Rule != expectedRule || !subscriptionGroupPattern.MatchString(summary.Group) ||
+				strings.TrimSpace(summary.Group) != summary.Group || len(summary.Removed) != 0 ||
+				len(summary.Added) > 1 || (len(summary.Added) == 1 && summary.Added[0] != expectedRule) {
+				return out, errRPC
+			}
+			if p.Kind == "mihomo.provider" && (summary.Group != p.Group || summary.Position <= 0 ||
+				summary.FakeIP == nil || *summary.FakeIP != p.FakeIP) {
+				return out, errRPC
+			}
+			if ruleChangeGroup != "" && summary.Group != ruleChangeGroup {
+				return out, errors.New("Список правил направлен в разные группы на узлах пары")
+			}
+			ruleChangeGroup = summary.Group
 			row.Summary, _ = json.Marshal(summary)
 		}
 		row.SubscriptionState = ""
@@ -719,6 +819,19 @@ func (c *controller) apply(id string) (applyView, error) {
 			if err != nil || *summary.Present != (reply.Token != "") {
 				applyErr = errors.New("Не удалось подтвердить отзыв профиля WireGuard")
 				unknown = true
+				break
+			}
+		}
+		if p.kind == "mihomo.domain" || p.kind == "mihomo.provider" {
+			var summary mihomoRuleChangeSummary
+			if json.Unmarshal(h.Summary, &summary) != nil {
+				applyErr, unknown = errRPC, true
+				break
+			}
+			wantReceipt := p.kind == "mihomo.provider" || len(summary.Added) != 0
+			if wantReceipt != (reply.Token != "") {
+				applyErr = errors.New("Узел не подтвердил ожидаемое изменение правил Mihomo")
+				unknown = reply.Token == ""
 				break
 			}
 		}

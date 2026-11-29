@@ -14,7 +14,7 @@ except ImportError:
 STATE = Path("/var/lib/nx-network-agent/cluster-jobs.json")
 ID = re.compile(r"[A-Z2-7]{26}")
 HOST = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
-KINDS = {"wg.peer", "wg.revoke", "mihomo.rules", "mihomo.subscription"}
+KINDS = {"wg.peer", "wg.revoke", "mihomo.rules", "mihomo.domain", "mihomo.provider", "mihomo.subscription"}
 IN_PROGRESS = {"applying", "rolling_back"}
 BLOCKED = {"unknown", "rollback_failed"}
 STATUSES = IN_PROGRESS | BLOCKED | {"done", "failed", "rolled_back"}
