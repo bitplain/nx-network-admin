@@ -53,9 +53,10 @@ type hostPreview struct {
 }
 
 type draftPlan struct {
-	ID      string        `json:"id"`
-	Summary string        `json:"summary"`
-	Hosts   []hostPreview `json:"hosts"`
+	ID           string        `json:"id"`
+	Summary      string        `json:"summary"`
+	Hosts        []hostPreview `json:"hosts"`
+	ClientRoutes []string      `json:"client_routes,omitempty"`
 
 	kind    string
 	args    map[string]any
@@ -95,6 +96,35 @@ type wgInterface struct {
 type wgSnapshot struct {
 	Owner      bool          `json:"vip_owner"`
 	Interfaces []wgInterface `json:"interfaces"`
+}
+
+type gatewaySnapshot struct {
+	Enabled   bool   `json:"enabled"`
+	Interface string `json:"interface"`
+}
+
+func (c *controller) gatewayClientRoutes(ctx context.Context, targets []string, name string) ([]string, error) {
+	if !strings.HasPrefix(name, "wg-nx") {
+		return nil, nil
+	}
+	configured, ready := 0, 0
+	for _, id := range targets {
+		var state gatewaySnapshot
+		target, _ := c.lookupHost(id)
+		if c.rpc(ctx, target, "gateway.inventory", nil, &state) == nil && state.Interface == name {
+			configured++
+			if state.Enabled {
+				ready++
+			}
+		}
+	}
+	if configured == 0 {
+		return nil, nil
+	}
+	if ready != len(targets) {
+		return nil, errors.New("Шлюз Mihomo на интерфейсе пока не готов на всех выбранных узлах")
+	}
+	return []string{"0.0.0.0/0", "::/0"}, nil
 }
 
 func (c *controller) clusterOrder(ctx context.Context, hosts []string, iface string) ([]string, string, string, []string, error) {
@@ -274,6 +304,13 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 		if err != nil {
 			return out, err
 		}
+		if len(p.ClientRoutes) == 0 {
+			p.ClientRoutes, err = c.gatewayClientRoutes(ctx, order, p.Interface)
+			if err != nil {
+				return out, err
+			}
+		}
+		out.ClientRoutes = p.ClientRoutes
 		key, err := ecdh.X25519().GenerateKey(rand.Reader)
 		if err != nil {
 			return out, err
@@ -297,6 +334,16 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 		}
 		out.args["interface"], out.args["addresses"], out.args["port"] = p.Interface, addresses, p.Port
 		out.Summary = "Создать WireGuard-интерфейс " + p.Interface
+	case "gateway":
+		if len(order) != 1 || !interfaceName.MatchString(p.Interface) || !strings.HasPrefix(p.Interface, "wg-nx") {
+			return out, errors.New("Выберите один хост и управляемый интерфейс wg-nx…")
+		}
+		pair := c.clusterConfig()
+		if p.Interface == pair.Interface && slices.Contains(pair.Hosts, order[0]) {
+			return out, errors.New("Для парного интерфейса настройте шлюз во время подключения резерва")
+		}
+		out.args["interface"] = p.Interface
+		out.Summary = "Направить трафик " + p.Interface + " через Mihomo"
 	case "mihomo.install":
 		if len(order) != 1 {
 			return out, errors.New("Установка Mihomo выполняется на одном хосте")
@@ -414,7 +461,7 @@ type applyView struct {
 func (c *controller) verifyOrder(ctx context.Context, p draftPlan) error {
 	if p.active == "" {
 		pair := c.clusterConfig()
-		if p.kind == "wg.peer" && len(p.Hosts) == 1 && p.args["interface"] == pair.Interface && slices.Contains(pair.Hosts, p.Hosts[0].ID) {
+		if (p.kind == "wg.peer" || p.kind == "gateway") && len(p.Hosts) == 1 && p.args["interface"] == pair.Interface && slices.Contains(pair.Hosts, p.Hosts[0].ID) {
 			return errors.New("Интерфейс подключён к кластеру. Создайте новый предпросмотр для пары")
 		}
 		return nil
@@ -451,6 +498,9 @@ func (c *controller) apply(id string) (applyView, error) {
 		return applyView{}, errBusy
 	}
 	defer c.writes.Unlock()
+	if c.readOnly() {
+		return applyView{}, errors.New("Аддон работает в режиме чтения")
+	}
 	c.mu.Lock()
 	p, ok := c.plans[id]
 	delete(c.plans, id)
@@ -527,17 +577,35 @@ func (c *controller) rollback(id string) (jobView, error) {
 		return jobView{}, errBusy
 	}
 	defer c.writes.Unlock()
+	if c.readOnly() {
+		return jobView{}, errors.New("Аддон работает в режиме чтения")
+	}
 	row, ok := c.journal.get(id)
 	if !ok || !row.Rollbackable {
 		return jobView{}, errors.New("Откат этой операции недоступен")
 	}
-	if c.enrolled.Load() != nil && strings.HasPrefix(row.Kind, "wg.") {
+	if c.enrolled.Load() != nil && (strings.HasPrefix(row.Kind, "wg.") || row.Kind == "gateway") {
 		pair := c.clusterConfig()
 		if row.Interface == "" || row.Interface == pair.Interface {
 			_, primary := row.Revisions[pair.Hosts[0]]
 			_, standby := row.Revisions[pair.Hosts[1]]
 			if primary != standby {
 				return jobView{}, errors.New("Откат на одном узле нарушит синхронизацию WireGuard в кластере")
+			}
+		}
+	}
+	if row.Kind == "wg.interface" {
+		for _, item := range row.Receipts {
+			target, _ := c.lookupHost(item.Host)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			var state gatewaySnapshot
+			err := c.rpc(ctx, target, "gateway.inventory", nil, &state)
+			cancel()
+			if err != nil && err.Error() != "operation is not supported" {
+				return jobView{}, errors.New("Не удалось проверить, используется ли интерфейс шлюзом Mihomo")
+			}
+			if state.Interface != "" && (row.Interface == "" || state.Interface == row.Interface) {
+				return jobView{}, errors.New("Сначала отключите шлюз Mihomo для этого интерфейса через журнал операций")
 			}
 		}
 	}

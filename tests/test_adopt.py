@@ -113,7 +113,20 @@ class InstallDetectionTest(unittest.TestCase):
             "unit": digest(self.unit), "provider": "a" * 64,
         }}))
         self.owner.chmod(0o600)
+        self.processes[9] = (self.binary, [b"mihomo", b"-d", os.fsencode(self.installer["MIHOMO_RUNTIME"]),
+                                           b"-f", os.fsencode(self.config)])
         self.assertEqual(self.detect()[0], "addon-managed")
+
+        dropin = self.unit.with_suffix(".service.d") / "90-nx-network-admin-subscriptions.conf"
+        self.service["DropInPaths"] = str(dropin)
+        self.processes[9][1][-1] = os.fsencode(self.config.with_name("nx-network-admin-subscriptions.json"))
+        validate = Mock()
+        self.installer["validate_managed_overlay"] = validate
+        self.assertEqual(self.detect()[0], "addon-managed")
+        validate.assert_called_once_with()
+
+        self.service["DropInPaths"] += " /etc/systemd/system/mihomo.service.d/unexpected.conf"
+        self.assertEqual(self.detect()[0], "ambiguous")
 
     def test_recognizes_active_existing_config_and_binary(self):
         self.existing()

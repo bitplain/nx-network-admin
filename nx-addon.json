@@ -1,8 +1,8 @@
 {
   "api": 1,
   "description": {
-    "en": "Private admin for WireGuard and Mihomo, with a read-only two-node admin interface behind one virtual IP.",
-    "ru": "Приватная админка WireGuard и Mihomo с доступом к двум узлам через один виртуальный IP в режиме чтения."
+    "en": "Route WireGuard clients through Mihomo and deploy a two-node cluster with one admin VIP.",
+    "ru": "Маршрутизация клиентов WireGuard через Mihomo и развёртывание пары с общим VIP админки."
   },
   "docs": "https://github.com/bitplain/nx-network-admin#readme",
   "events": [
@@ -83,9 +83,9 @@
     "panel": "\u003e=0.2.1"
   },
   "setup": "/nx/setup",
-  "signature": "8bFajfbe5yhrrJFQ9D84wRxgCxqXWcd+23A6dlJNzSD6rkkihgHMKD3zvxvIOzJiMRShOqMrwtitmab7a8LDBg==",
+  "signature": "1EHuEUR0+3ugVdOXWQYH+DsnUV5jOCdRUUIGeJEoeJVv/iBZenQ6xmEho1gTzTuPRN72ERnMKuh7gamC/Bs1Cg==",
   "slug": "nx-network-admin",
   "ui": "/",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "webhook": "/nx/events"
 }

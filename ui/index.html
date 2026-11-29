@@ -41,6 +41,7 @@
             </div>
             <div class="actions">
               <button class="button quiet" type="button" data-operation="wg.interface" disabled hidden>Новый интерфейс</button>
+              <button class="button quiet" type="button" data-operation="gateway" disabled hidden>Маршрут через Mihomo</button>
               <button class="button primary" type="button" data-operation="wg.peer" disabled hidden><span aria-hidden="true">＋</span> Новый клиент</button>
             </div>
           </header>
@@ -133,6 +134,11 @@
             <label>Виртуальный IPv4<input name="vip" placeholder="192.168.1.19" inputmode="decimal" maxlength="15" required></label>
             <label>Интерфейс WireGuard<input name="interface" value="wg0" maxlength="15" spellcheck="false" required></label>
             <label id="cluster-vrid-field" hidden>Идентификатор VRRP<input name="vrid" type="number" value="51" min="1" max="255" required disabled></label>
+            <div class="span-all check-list" id="cluster-create-options" hidden>
+              <label><input type="checkbox" name="copy_mihomo" checked disabled> Перенести подписки и правила управляемого Mihomo</label>
+              <label><input type="checkbox" name="admin_vip" id="cluster-admin-vip" checked disabled> Общий HTTPS-вход в две админки в режиме чтения</label>
+            </div>
+            <label id="cluster-primary-ssh-field" hidden>SSH-порт первого узла<input name="primary_ssh_port" type="number" value="22" min="1" max="65535" required disabled></label>
           </div>
         </fieldset>
         <fieldset class="cluster-fields">

@@ -11,6 +11,7 @@ const sections = {
 const operations = {
   "wg.peer": "Выдать профиль WireGuard",
   "wg.interface": "Создать интерфейс WireGuard",
+  gateway: "Направить WireGuard через Mihomo",
   "mihomo.install": "Установить Mihomo",
   "mihomo.rules": "Изменить правила Mihomo",
   "mihomo.subscription": "Управление VPN-подписками",
@@ -275,6 +276,8 @@ function renderCluster() {
   heading.append(element("h2", "", "Кластер подключён"), tag(caption, tone));
   board.replaceChildren(heading, detailList([
     ["VIP", status.vip && element("code", "", status.vip)],
+    ["Адрес входа в NX", status.admin_url && element("code", "", status.admin_url)],
+    ["SHA-256 сертификата VIP", status.vip_fingerprint && element("code", "", status.vip_fingerprint)],
     [status.status === "degraded" ? "VIP виден на узле" : "Владелец VIP", status.owner && hostName(status.owner)],
     ["Узлы", values(status.hosts).map(hostName)],
     ["Нет ответа от", values(status.unreachable).map(hostName).join(", ")],
@@ -324,9 +327,16 @@ function clusterField(name) {
 
 function updateClusterMode() {
   const mode = clusterField("mode").value;
+  const create = mode === "create";
+  const vipAdmin = create && clusterField("admin_vip").checked;
   get("cluster-mode-help").textContent = clusterModes[mode].help;
-  get("cluster-vrid-field").hidden = mode !== "create";
-  clusterField("vrid").disabled = mode !== "create";
+  get("cluster-vrid-field").hidden = !create;
+  clusterField("vrid").disabled = !create;
+  get("cluster-create-options").hidden = !create;
+  clusterField("copy_mihomo").disabled = !create;
+  clusterField("admin_vip").disabled = !create;
+  get("cluster-primary-ssh-field").hidden = !vipAdmin;
+  clusterField("primary_ssh_port").disabled = !vipAdmin;
 }
 
 function updateClusterConfirmation() {
@@ -413,6 +423,7 @@ function showClusterPlan(plan) {
     ["Машина с аддоном", plan.primary_address],
     ["Вторая машина", plan.address],
     ["VIP", plan.vip],
+    ["Адрес входа в NX", plan.admin_url && element("code", "", plan.admin_url)],
     ["Владелец VIP", plan.owner ? (plan.owner === "standby" ? "Вторая машина" : hostName(plan.owner)) : null],
     ["Интерфейс WireGuard", plan.interface],
     ["Идентификатор VRRP", plan.mode === "create" ? plan.vrid : null],
@@ -459,7 +470,12 @@ async function previewCluster(event) {
     vip: clusterField("vip").value.trim(),
     interface: clusterField("interface").value.trim(),
   };
-  if (mode === "create") request.vrid = Number(clusterField("vrid").value);
+  if (mode === "create") {
+    request.vrid = Number(clusterField("vrid").value);
+    request.copy_mihomo = clusterField("copy_mihomo").checked;
+    request.admin_vip = clusterField("admin_vip").checked;
+    if (request.admin_vip) request.primary_ssh_port = Number(clusterField("primary_ssh_port").value);
+  }
   state.clusterPending = true;
   clusterField("private_key").value = "";
   notice("cluster-preview-error");
@@ -526,6 +542,9 @@ function renderHosts() {
       const details = element("details", "host-interface");
       details.append(element("summary", "mono", device.name || missing));
       const fields = element("div", "interface-detail");
+      if (data.gateway?.interface === device.name) {
+        fields.append(tag(data.gateway.enabled ? "Маршрут через Mihomo" : "Шлюз Mihomo недоступен", data.gateway.enabled ? "ok" : "warn"));
+      }
       fields.append(element("p", "", "Адреса " + formatScalar(device.addresses)));
       fields.append(element("p", "", "UDP-порт " + formatScalar(device.port)));
       if (device.public_key) fields.append(element("p", "mono", device.public_key));
@@ -1060,6 +1079,7 @@ function eligibleHosts(kind) {
     switch (kind) {
       case "wg.peer": return values(data.wireguard?.interfaces).length > 0;
       case "wg.interface": return (hostKind === "apu" || local === true) && Boolean(data.wireguard);
+      case "gateway": return data.gateway?.supported === true && data.gateway.status === "disabled" && gatewayInterfaces(id).length > 0;
       case "mihomo.install": return data.mihomo?.installed === false;
       case "mihomo.rules": return data.mihomo?.installed === true;
       case "mihomo.subscription": return data.mihomo?.installed === true && data.mihomo.subscriptions_managed === true;
@@ -1107,6 +1127,12 @@ function peerInterfaces(hosts) {
     .filter((name) => !cluster?.hosts.includes(hosts[0]) || name !== cluster.interface);
 }
 
+function gatewayInterfaces(id) {
+  const { cluster } = state;
+  return values(inventory(id).gateway?.interfaces)
+    .filter((name) => !cluster?.hosts.includes(id) || name !== cluster.interface);
+}
+
 function targetChoices(kind, id = "", provider = null) {
   const hosts = eligibleHosts(kind);
   const single = hosts.filter((host) => (!id || host.id === id) &&
@@ -1129,14 +1155,15 @@ function targetChoices(kind, id = "", provider = null) {
 function renderPlanInterfaces() {
   const select = get("plan-interface");
   if (!select) return;
-  const choices = peerInterfaces(checkedHosts());
+  const hosts = checkedHosts();
+  const choices = state.operation === "gateway" ? gatewayInterfaces(hosts[0]) : peerInterfaces(hosts);
   selectOptions(select, choices.map((name) => [name, name]), "Выберите интерфейс");
   const filter = get("interface-filter").value;
   if (!select.value && choices.includes(filter)) select.value = filter;
   if (!select.value && choices.length === 1) select.value = choices[0];
 }
 
-function peerFields() {
+function interfaceSelect() {
   const field = element("label");
   field.append(element("span", "", "Интерфейс"));
   const select = element("select");
@@ -1144,12 +1171,16 @@ function peerFields() {
   select.name = "interface";
   select.required = true;
   field.append(select);
+  return field;
+}
+
+function peerFields() {
   return [
-    field,
+    interfaceSelect(),
     textField({ name: "name", label: "Имя клиента", placeholder: "phone", maxLength: 32, pattern: "[a-z0-9][a-z0-9_\\-]{0,31}", help: "Строчные латинские буквы, цифры, дефис и подчёркивание.", required: true }),
     textField({ name: "allowed_ips", label: "Адреса клиента", placeholder: "10.8.0.25/32", help: "Адреса через пробел или запятую.", required: true }),
     textField({ name: "endpoint", label: "Публичный endpoint", placeholder: "vpn.example.com:51820", required: true }),
-    textField({ name: "client_routes", label: "Маршруты клиента", placeholder: "10.8.0.0/24", help: "Если пусто, используются подсети интерфейса." }),
+    textField({ name: "client_routes", label: "Маршруты клиента", placeholder: "10.8.0.0/24", help: "Если пусто, для интерфейса со шлюзом Mihomo используется полный туннель, для остальных — подсети интерфейса." }),
     textField({ name: "dns", label: "DNS клиента", placeholder: "10.8.0.1" }),
   ];
 }
@@ -1243,7 +1274,7 @@ function openOperation(kind, id = "", details = null) {
   get("plan-preview").hidden = true;
   const subscription = kind === "mihomo.subscription";
   get("editor-heading").textContent = subscription ? subscriptionActions[details.action] : operations[kind];
-  get("editor-context").textContent = kind.startsWith("wg.") ? "WireGuard" : "Mihomo";
+  get("editor-context").textContent = kind.startsWith("wg.") || kind === "gateway" ? "WireGuard" : "Mihomo";
   const remove = subscription && details.action === "delete";
   const applyButton = get("apply-plan");
   applyButton.classList.toggle("primary", !remove);
@@ -1272,6 +1303,7 @@ function openOperation(kind, id = "", details = null) {
   let fields = [];
   if (kind === "wg.peer") fields = peerFields();
   if (kind === "wg.interface") fields = interfaceFields();
+  if (kind === "gateway") fields = [interfaceSelect()];
   if (kind === "mihomo.rules" && details) {
     fields = [
       textField({ name: "provider", label: "Поставщик правил", value: details.name, readOnly: true, full: true }),
@@ -1291,7 +1323,7 @@ function readPlan() {
   const hosts = checkedHosts();
   if (!hosts.length) throw new Error("Выберите хотя бы один узел.");
   const plan = { kind, hosts };
-  if (kind.startsWith("wg.")) plan.interface = read("interface");
+  if (kind.startsWith("wg.") || kind === "gateway") plan.interface = read("interface");
   if (kind === "wg.peer") {
     plan.name = read("name");
     plan.allowed_ips = splitList(read("allowed_ips"));
@@ -1427,7 +1459,7 @@ function renderPreview(plan, request) {
   if (!client.hidden) {
     client.append(element("h3", "", "Клиентский профиль"), detailList([
       ["Endpoint", request.endpoint],
-      ["Маршруты", request.client_routes.length ? request.client_routes : "Подсети интерфейса"],
+      ["Маршруты", values(plan.client_routes).length ? plan.client_routes : "Подсети интерфейса"],
       ["DNS", request.dns.length ? request.dns : missing],
     ]));
   }
@@ -1746,6 +1778,7 @@ get("probe-host").addEventListener("change", renderProbeProviders);
 get("probe-form").addEventListener("submit", probe);
 get("start-cluster").addEventListener("click", openClusterWizard);
 get("cluster-mode").addEventListener("change", updateClusterMode);
+get("cluster-admin-vip").addEventListener("change", updateClusterMode);
 clusterField("address").addEventListener("input", resetClusterKey);
 clusterField("port").addEventListener("input", resetClusterKey);
 get("cluster-probe-key").addEventListener("click", readClusterKey);

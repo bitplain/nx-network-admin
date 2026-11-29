@@ -1,0 +1,420 @@
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"net/http"
+	"net/netip"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+type clusterMihomoFacts struct {
+	SourceReady   bool   `json:"source_ready"`
+	Revision      string `json:"revision"`
+	Rules         int    `json:"rules"`
+	Subscriptions int    `json:"subscriptions"`
+	Route         string `json:"route"`
+}
+
+func (c *controller) clusterProfile(ctx context.Context, local host, iface string) (clusterMihomoFacts, bool, error) {
+	var facts clusterMihomoFacts
+	if err := c.rpc(ctx, local, "cluster.mihomo.inspect", nil, &facts); err != nil {
+		return facts, false, err
+	}
+	if !facts.SourceReady || len(facts.Revision) != 64 || facts.Rules < 0 || facts.Subscriptions < 0 {
+		return facts, false, errors.New("Для переноса нужен рабочий Mihomo, установленный аддоном")
+	}
+	transferGateway, err := c.clusterGateway(ctx, local, iface)
+	return facts, transferGateway, err
+}
+
+func (c *controller) clusterGateway(ctx context.Context, local host, iface string) (bool, error) {
+	var gateway struct {
+		Enabled   bool   `json:"enabled"`
+		Interface string `json:"interface"`
+		Status    string `json:"status"`
+	}
+	if err := c.rpc(ctx, local, "gateway.inventory", nil, &gateway); err != nil {
+		return false, err
+	}
+	if gateway.Interface != iface {
+		return false, nil
+	}
+	if !gateway.Enabled || gateway.Status != "active" {
+		return false, errors.New("Перед переносом проверьте работающий маршрут WireGuard через Mihomo")
+	}
+	return true, nil
+}
+
+func (c *controller) clusterReceipt(row *job, h host, operation, token string) error {
+	row.Receipts = append(row.Receipts, receipt{h.ID, operation + ":" + token})
+	if err := c.journal.save(*row); err != nil {
+		return errors.New("Журнал не подтвердил подготовку изменения кластера")
+	}
+	return nil
+}
+
+func (c *controller) cloneClusterMihomo(ctx context.Context, targets [2]host, expected clusterMihomoFacts, row *job) error {
+	token := clusterToken()
+	if err := c.clusterReceipt(row, targets[1], "mihomo", token); err != nil {
+		return err
+	}
+	var key struct {
+		Certificate string `json:"certificate"`
+	}
+	if err := c.rpc(ctx, targets[1], "cluster.mihomo.prepare", map[string]any{"token": token}, &key); err != nil {
+		return err
+	}
+	var packet struct {
+		Envelope string `json:"envelope"`
+	}
+	if err := c.rpc(ctx, targets[0], "cluster.mihomo.seal", map[string]any{
+		"certificate": key.Certificate, "revision": expected.Revision,
+	}, &packet); err != nil {
+		return err
+	}
+	var result struct {
+		Imported bool `json:"imported"`
+		clusterMihomoFacts
+	}
+	if err := c.rpc(ctx, targets[1], "cluster.mihomo.import", map[string]any{
+		"token": token, "envelope": packet.Envelope,
+	}, &result); err != nil {
+		return err
+	}
+	if !result.Imported || result.Rules != expected.Rules || result.Subscriptions != expected.Subscriptions ||
+		result.Route != expected.Route {
+		return errors.New("Резерв не подтвердил профиль, подписки и правила Mihomo")
+	}
+	return nil
+}
+
+func (c *controller) cloneClusterGateway(ctx context.Context, standby host, iface string, row *job) error {
+	var preview struct {
+		Revision string `json:"revision"`
+	}
+	if err := c.rpc(ctx, standby, "gateway.preview", map[string]any{"interface": iface}, &preview); err != nil {
+		return err
+	}
+	token := clusterToken()
+	if err := c.clusterReceipt(row, standby, "gateway", token); err != nil {
+		return err
+	}
+	var result struct {
+		Token string `json:"token"`
+	}
+	if err := c.rpc(ctx, standby, "gateway.apply", map[string]any{
+		"interface": iface, "revision": preview.Revision, "token": token,
+	}, &result); err != nil {
+		return err
+	}
+	if result.Token != token {
+		return errRPC
+	}
+	return nil
+}
+
+type clusterAdminBackend struct {
+	port uint16
+	leaf []byte
+	host ssh.PublicKey
+}
+
+const primaryHostKeyPath = "/etc/ssh/ssh_host_ed25519_key.pub"
+
+func (p clusterInput) primarySSHPort() int {
+	if p.PrimarySSHPort == 0 {
+		return 22
+	}
+	return p.PrimarySSHPort
+}
+
+func (c *controller) clusterAdminURL(p clusterInput) string {
+	listen, err := netip.ParseAddrPort(c.cfg.Listen)
+	if err != nil {
+		return ""
+	}
+	return "https://" + net.JoinHostPort(p.VIP, strconv.Itoa(int(listen.Port()))) + "/"
+}
+
+func (c *controller) clusterPrimaryBackend(ctx context.Context, p clusterInput) (clusterAdminBackend, error) {
+	bind, err := netip.ParseAddrPort(c.cfg.Listen)
+	if err != nil || bind.Addr().String() != p.PrimaryAddress {
+		return clusterAdminBackend{}, errors.New("Для общего HTTPS-адреса аддон должен слушать реальный IPv4 первого узла")
+	}
+	leaf, err := readTrustedFile(c.cfg.TLSCert, vipTLSFileLimit)
+	if err != nil {
+		return clusterAdminBackend{}, errors.New("Сертификат первого аддона недоступен")
+	}
+	block, _ := pem.Decode(leaf)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return clusterAdminBackend{}, errors.New("Сертификат первого аддона должен быть в формате PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return clusterAdminBackend{}, errors.New("Некорректный сертификат первого аддона")
+	}
+	if _, err := vipPinnedTLS(cert, p.PrimaryAddress); err != nil {
+		return clusterAdminBackend{}, errors.New("Сертификат первого аддона должен действовать для его реального IPv4")
+	}
+	raw, err := readTrustedFile(primaryHostKeyPath, 4096)
+	if err != nil {
+		return clusterAdminBackend{}, errors.New("На первом узле отсутствует серверный ключ SSH Ed25519")
+	}
+	key, err := parseHostKey(string(raw))
+	if err != nil {
+		return clusterAdminBackend{}, err
+	}
+	presented, err := probeHostKey(ctx, p.PrimaryAddress, p.primarySSHPort())
+	if err != nil || !bytes.Equal(key.Marshal(), presented.Marshal()) {
+		return clusterAdminBackend{}, errors.New("SSH по реальному адресу первого узла не предъявил локальный ключ хоста")
+	}
+	return clusterAdminBackend{port: bind.Port(), leaf: leaf, host: key}, nil
+}
+
+const checkStandbyAdmin = `/bin/sh -c 'set -eu
+test ! -e /etc/nx-network-admin
+test ! -e /etc/nx-network-vip
+test ! -e /usr/local/sbin/nx-network-admin
+test ! -e /etc/systemd/system/nx-network-admin.service
+/usr/bin/uname -m
+'`
+
+func (c *controller) clusterAdminPreflight(ctx context.Context, p clusterInput, signer ssh.Signer) error {
+	if _, err := c.clusterPrimaryBackend(ctx, p); err != nil {
+		return err
+	}
+	raw, err := runEnrollmentSSH(ctx, p, signer, checkStandbyAdmin, nil)
+	if err != nil {
+		return errors.New("Для второй админки нужен резерв без действующей установки Network Admin")
+	}
+	expected := map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[runtime.GOARCH]
+	if expected == "" || strings.TrimSpace(string(raw)) != expected {
+		return errors.New("Для автоматического развёртывания двух админок архитектуры узлов должны совпадать")
+	}
+	return nil
+}
+
+func clusterCertificate(address string) (certPEM, privatePEM []byte, fingerprint string, err error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, nil, "", err
+	}
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber: serial, Subject: pkix.Name{CommonName: "NX Network Admin"},
+		IPAddresses: []net.IP{net.ParseIP(address)}, NotBefore: now.Add(-5 * time.Minute),
+		NotAfter: now.AddDate(1, 0, 0), KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	cert, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	private, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	defer clear(private)
+	digest := sha256.Sum256(cert)
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: private}), hex.EncodeToString(digest[:]), nil
+}
+
+type clusterAdminReplica struct {
+	Token        string `json:"token"`
+	VIP          string `json:"vip"`
+	Primary      string `json:"primary"`
+	Standby      string `json:"standby"`
+	Port         uint16 `json:"port"`
+	PrimaryPort  int    `json:"primary_ssh_port"`
+	Interface    string `json:"interface"`
+	PrimaryID    string `json:"primary_id"`
+	PrimaryLabel string `json:"primary_label"`
+	StandbyLabel string `json:"standby_label"`
+	Username     string `json:"username"`
+	PasswordHash string `json:"password_hash"`
+	PrimaryHost  string `json:"primary_host_key"`
+	PeerKey      string `json:"peer_key"`
+	PrimaryLeaf  string `json:"primary_leaf"`
+	StandbyLeaf  string `json:"standby_leaf"`
+	StandbyKey   string `json:"standby_key"`
+	VIPCert      string `json:"vip_cert"`
+	VIPKey       string `json:"vip_key"`
+	BinaryDigest string `json:"binary_digest"`
+}
+
+const runReplicaInstall = `/bin/sh -c 'set -eu
+umask 077
+dir=$(mktemp -d /var/tmp/nx-network-replica.XXXXXXXX)
+trap "rm -rf -- $dir" EXIT
+trap "exit 1" HUP INT TERM
+cd "$dir"
+tar --no-same-owner --no-same-permissions -xf -
+/usr/bin/python3 /usr/local/lib/nx-network-agent/cluster_ha.py "$dir"
+'`
+
+func installAdminReplica(ctx context.Context, p clusterInput, signer ssh.Signer, cfg clusterAdminReplica, binary, bundle []byte) error {
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	defer clear(raw)
+	var payload bytes.Buffer
+	archive := tar.NewWriter(&payload)
+	defer func() { clear(payload.Bytes()) }()
+	for _, entry := range []struct {
+		name string
+		data []byte
+	}{{"replica.json", raw}, {"nx-network-admin", binary}, {"bundle.tar.gz", bundle}} {
+		if err = archive.WriteHeader(&tar.Header{Name: entry.name, Mode: 0600, Size: int64(len(entry.data))}); err != nil {
+			return err
+		}
+		if _, err = archive.Write(entry.data); err != nil {
+			return err
+		}
+	}
+	if err = archive.Close(); err != nil {
+		return err
+	}
+	_, err = runEnrollmentSSH(ctx, p, signer, runReplicaInstall, &payload)
+	return err
+}
+
+func (c *controller) installClusterAdmin(ctx context.Context, plan *clusterDraft, targets [2]host, row *job) (string, error) {
+	p := plan.Desired
+	primary, err := c.clusterPrimaryBackend(ctx, p)
+	if err != nil {
+		return "", err
+	}
+	binary, err := readTrustedFile("/usr/local/sbin/nx-network-admin", 40<<20)
+	if err != nil {
+		return "", errors.New("На первом узле нет доверенного исполняемого файла аддона")
+	}
+	bundle, err := readTrustedFile(clusterBundlePath, 2<<20)
+	if err != nil {
+		return "", errors.New("На первом узле нет доверенного пакета для второй админки")
+	}
+	standbyCert, standbyKey, _, err := clusterCertificate(p.Address)
+	if err != nil {
+		return "", err
+	}
+	defer clear(standbyKey)
+	vipCert, vipKey, fingerprint, err := clusterCertificate(p.VIP)
+	if err != nil {
+		return "", err
+	}
+	defer clear(vipKey)
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", err
+	}
+	defer clear(private)
+	block, err := ssh.MarshalPrivateKey(private, "nx-network-admin-standby")
+	if err != nil {
+		return "", err
+	}
+	defer clear(block.Bytes)
+	key := pem.EncodeToMemory(block)
+	defer clear(key)
+	peerKey, err := ssh.NewPublicKey(public)
+	if err != nil {
+		return "", err
+	}
+	standbyToken := clusterToken()
+	if err := c.clusterReceipt(row, targets[1], "ha", standbyToken); err != nil {
+		return "", err
+	}
+	signed := sha256.Sum256(binary)
+	primaryLabel := targets[0].Label
+	if primaryLabel == "" {
+		primaryLabel = targets[0].ID
+	}
+	if err := installAdminReplica(ctx, p, plan.Signer, clusterAdminReplica{
+		Token: standbyToken, VIP: p.VIP, Primary: p.PrimaryAddress, Standby: p.Address, Port: primary.port,
+		PrimaryPort: p.primarySSHPort(), Interface: p.Interface, PrimaryID: targets[0].ID,
+		PrimaryLabel: primaryLabel, StandbyLabel: targets[1].Label, Username: c.cfg.Username,
+		PasswordHash: c.cfg.PasswordHash, PrimaryHost: authorizedKey(primary.host), PeerKey: string(key),
+		PrimaryLeaf: string(primary.leaf), StandbyLeaf: string(standbyCert), StandbyKey: string(standbyKey),
+		VIPCert: string(vipCert), VIPKey: string(vipKey), BinaryDigest: hex.EncodeToString(signed[:]),
+	}, binary, bundle); err != nil {
+		return "", fmt.Errorf("Установка аддона на резерве: %w", err)
+	}
+	primaryToken := clusterToken()
+	if err := c.clusterReceipt(row, targets[0], "ha", primaryToken); err != nil {
+		return "", err
+	}
+	var result struct {
+		Installed bool `json:"installed"`
+	}
+	if err := c.rpc(ctx, targets[0], "cluster.ha.install", map[string]any{
+		"token": primaryToken, "vip": p.VIP, "primary": p.PrimaryAddress, "standby": p.Address,
+		"port": primary.port, "interface": p.Interface, "primary_leaf": string(primary.leaf),
+		"standby_leaf": string(standbyCert), "vip_cert": string(vipCert), "vip_key": string(vipKey),
+		"peer_public": authorizedKey(peerKey),
+	}, &result); err != nil {
+		return "", fmt.Errorf("Подключение общего HTTPS-адреса: %w", err)
+	}
+	if !result.Installed {
+		return "", errRPC
+	}
+	if _, err := runEnrollmentSSH(ctx, p, plan.Signer,
+		"/usr/bin/python3 /usr/local/lib/nx-network-agent/cluster_ha.py --verify-peer", nil); err != nil {
+		return "", errors.New("Резервная админка не подтвердила доступ к инвентарю первого узла")
+	}
+	if err := confirmAdminVIP(ctx, c.clusterAdminURL(p), vipCert); err != nil {
+		return "", err
+	}
+	return fingerprint, nil
+}
+
+func confirmAdminVIP(ctx context.Context, origin string, cert []byte) error {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(cert) || origin == "" {
+		return errRPC
+	}
+	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}
+	defer transport.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"health", nil)
+	if err != nil {
+		return errRPC
+	}
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	response, err := client.Do(req)
+	if err == nil {
+		_ = response.Body.Close()
+		if response.StatusCode == http.StatusOK {
+			return nil
+		}
+	}
+	return errors.New("Общий HTTPS-адрес не подтвердил работоспособность аддона")
+}

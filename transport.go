@@ -125,10 +125,17 @@ type agentFailure struct{ reason string }
 
 func (e agentFailure) Error() string { return e.reason }
 
-type boundedOutput struct{ bytes.Buffer }
+type boundedOutput struct {
+	bytes.Buffer
+	limit int
+}
 
 func (buf *boundedOutput) Write(p []byte) (int, error) {
-	if buf.Len()+len(p) > 1<<20 {
+	limit := buf.limit
+	if limit == 0 {
+		limit = 1 << 20
+	}
+	if buf.Len()+len(p) > limit {
 		return 0, errors.New("host response exceeds limit")
 	}
 	return buf.Buffer.Write(p)
@@ -136,10 +143,12 @@ func (buf *boundedOutput) Write(p []byte) (int, error) {
 
 func callAgent(ctx context.Context, h host, op string, args map[string]any, dest any) error {
 	limit := 18 * time.Second
-	if op == "mihomo.install.apply" {
+	if op == "mihomo.install.apply" || op == "cluster.mihomo.import" {
 		limit = 4 * time.Minute
+	} else if op == "cluster.ha.rollback" {
+		limit = 45 * time.Second
 	} else if op == "mihomo.rules.apply" || op == "mihomo.rollback" || op == "mihomo.subscription.apply" ||
-		op == "mihomo.subscription.preview" {
+		op == "mihomo.subscription.preview" || op == "gateway.apply" || op == "gateway.rollback" {
 		limit = 90 * time.Second
 	} else if strings.HasPrefix(op, "cluster.") && op != "cluster.inspect" {
 		limit = 90 * time.Second
@@ -166,6 +175,9 @@ func callAgent(ctx context.Context, h host, op string, args map[string]any, dest
 	}
 	cmd.Stdin = bytes.NewReader(payload)
 	var output boundedOutput
+	if op == "cluster.mihomo.seal" {
+		output.limit = 3*1024*1024 + 65536
+	}
 	cmd.Stdout = &output
 	cmd.WaitDelay = 2 * time.Second
 	err = cmd.Run()

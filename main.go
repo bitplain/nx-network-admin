@@ -65,7 +65,7 @@ func (c *controller) admin(next http.HandlerFunc) http.HandlerFunc {
 			replyError(w, http.StatusUnauthorized, errors.New("Войдите в админку"))
 			return
 		}
-		if c.cfg.ReadOnly && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		if c.readOnly() && r.Method != http.MethodGet && r.Method != http.MethodHead {
 			replyError(w, http.StatusForbidden, errors.New("Аддон работает в режиме чтения"))
 			return
 		}
@@ -91,7 +91,7 @@ func uiAsset(w http.ResponseWriter, name, contentType string) {
 }
 
 func (c *controller) inventoryContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	if c.cfg.ReadOnly {
+	if c.readOnly() {
 		return context.WithTimeout(ctx, 8*time.Second)
 	}
 	return context.WithCancel(ctx)
@@ -99,11 +99,13 @@ func (c *controller) inventoryContext(ctx context.Context) (context.Context, con
 
 func (c *controller) routes(mux *http.ServeMux) {
 	c.clusterRoutes(mux)
-	if c.cfg.ReadOnly {
-		mux.HandleFunc("GET /ha/health", func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusNoContent)
-		})
-	}
+	mux.HandleFunc("GET /ha/health", func(w http.ResponseWriter, r *http.Request) {
+		if !c.readOnly() {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("GET /{$}", c.admin(func(w http.ResponseWriter, _ *http.Request) {
 		uiAsset(w, "index.html", "text/html; charset=utf-8")
 	}))
@@ -124,9 +126,9 @@ func (c *controller) routes(mux *http.ServeMux) {
 		registered := c.registeredHosts()
 		hosts := make([]publicHost, 0, len(registered))
 		for _, h := range registered {
-			hosts = append(hosts, publicHost{h.ID, h.Label, h.Kind, h.Transport == "local", c.cfg.ReadOnly || c.standbyReadOnly(h.ID)})
+			hosts = append(hosts, publicHost{h.ID, h.Label, h.Kind, h.Transport == "local", c.readOnly() || c.standbyReadOnly(h.ID)})
 		}
-		response := map[string]any{"hosts": hosts, "read_only": c.cfg.ReadOnly}
+		response := map[string]any{"hosts": hosts, "read_only": c.readOnly()}
 		if pair := c.clusterConfig(); len(pair.Hosts) > 0 {
 			response["cluster"] = pair
 		}
@@ -142,7 +144,8 @@ func (c *controller) routes(mux *http.ServeMux) {
 		queries := []struct{ name, op string }{{"observer", "observer.inventory"}}
 		if r.URL.Query().Get("view") != "observer" {
 			queries = append(queries, struct{ name, op string }{"wireguard", "wg.inventory"},
-				struct{ name, op string }{"mihomo", "mihomo.inventory"})
+				struct{ name, op string }{"mihomo", "mihomo.inventory"},
+				struct{ name, op string }{"gateway", "gateway.inventory"})
 		}
 		ctx, cancel := c.inventoryContext(r.Context())
 		defer cancel()
@@ -158,7 +161,7 @@ func (c *controller) routes(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("GET /api/jobs", c.admin(func(w http.ResponseWriter, _ *http.Request) {
 		jobs := c.journal.views()
-		if c.cfg.ReadOnly {
+		if c.readOnly() {
 			for i := range jobs {
 				jobs[i].Rollbackable = false
 			}
@@ -319,7 +322,7 @@ func hashPassword() error {
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "version" {
-		fmt.Println("0.1.4")
+		fmt.Println("0.1.5")
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "vip-gateway" {

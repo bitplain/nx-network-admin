@@ -6,6 +6,7 @@ mode=local
 policy=
 public_key=
 cluster_packages=false
+gateway_packages=false
 package_index_ready=false
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -13,6 +14,7 @@ while [ "$#" -gt 0 ]; do
         --policy) policy=${2:?}; shift 2 ;;
         --public-key-file) public_key=${2:?}; shift 2 ;;
         --cluster-dependencies|--cluster-create) cluster_packages=true; shift ;;
+        --gateway-dependencies) gateway_packages=true; shift ;;
         *) printf '%s\n' "Unknown host installation option" >&2; exit 2 ;;
     esac
 done
@@ -98,6 +100,9 @@ packages="sudo openssh-client python3 python3-yaml wireguard-tools iproute2 curl
 if [ "$cluster_packages" = true ]; then
     packages="$packages keepalived iputils-arping"
 fi
+if [ "$gateway_packages" = true ]; then
+    packages="$packages nftables"
+fi
 for package in $packages; do
     if [ "$(dpkg-query -W -f '${db:Status-Status}' "$package" 2>/dev/null || true)" != installed ]; then
         missing="$missing $package"
@@ -144,9 +149,11 @@ fi
 install -d -o "$account" -g "$account" -m 0700 "$home"
 install -d -m 0755 /usr/local/lib/nx-network-agent /usr/local/sbin
 install -m 0644 "$base/host/wireguard.py" "$base/host/mihomo.py" "$base/host/cluster.py" "$base/host/cluster_wg.py" /usr/local/lib/nx-network-agent/
-if [ -f "$base/host/subscriptions.py" ]; then
-    install -m 0644 "$base/host/subscriptions.py" /usr/local/lib/nx-network-agent/
-fi
+for module in subscriptions gateway cluster_mihomo cluster_ha; do
+    if [ -f "$base/host/$module.py" ]; then
+        install -m 0644 "$base/host/$module.py" /usr/local/lib/nx-network-agent/
+    fi
+done
 install -m 0755 "$base/host/agent.py" /usr/local/sbin/nx-network-agent
 install -d -m 0700 /etc/nx-network-agent /var/lib/nx-network-agent
 

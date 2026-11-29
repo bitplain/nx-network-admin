@@ -113,6 +113,7 @@ KEY = CONFIG_DIR / "tls.key"
 LOCAL_SUDO = Path("/etc/sudoers.d") / ACCOUNT
 LOCAL_SUDO_CONTENTS = b'nx-network-admin ALL=(root) NOPASSWD: /usr/local/sbin/nx-network-agent ""\n'
 HOST_POLICY = Path("/etc/nx-network-agent/policy.json")
+HOST_MODULE_DIR = Path("/usr/local/lib/nx-network-agent")
 MIHOMO_OWNER = Path("/var/lib/nx-network-agent/mihomo/installation.json")
 MIHOMO_CONFIG = Path("/etc/mihomo/config.yaml")
 MIHOMO_SECRET = MIHOMO_CONFIG.with_name("controller-secret")
@@ -141,6 +142,9 @@ OPTIONAL_LIMITS = {
     "host/adopt.py": 64 * 1024,
     "host/cluster.py": 128 * 1024,
     "host/cluster_wg.py": 128 * 1024,
+    "host/gateway.py": 256 * 1024,
+    "host/cluster_mihomo.py": 256 * 1024,
+    "host/cluster_ha.py": 256 * 1024,
     "host/subscriptions.py": 256 * 1024,
     "THIRD_PARTY_NOTICES.txt": 256 * 1024,
     "install-observer.sh": 128 * 1024,
@@ -168,7 +172,7 @@ def parse_arguments():
         argv = [os.fsdecode(value) for value in options.read().split(b"\0")[:-1]]
     parser = InstallArgumentParser(prog="install.sh", allow_abbrev=False)
     parser.add_argument("--method", choices=("script",), default="script")
-    parser.add_argument("--version", metavar="TAG", help="release tag, such as v0.1.4")
+    parser.add_argument("--version", metavar="TAG", help="release tag, such as v0.1.5")
     parser.add_argument("--binary-file", metavar="ARCHIVE", help="install a local release archive")
     parser.add_argument("--sha256", metavar="DIGEST", help="trusted SHA-256 of the release archive")
     parser.add_argument("--opt", action="append", default=[], metavar="KEY=VALUE", help="NX wizard option")
@@ -187,7 +191,7 @@ def parse_arguments():
     if args.purge and not args.uninstall:
         raise InstallError("--purge requires --uninstall")
     if args.version is not None and not TAG.fullmatch(args.version):
-        raise InstallError("Use a release tag such as v0.1.4")
+        raise InstallError("Use a release tag such as v0.1.5")
     if args.sha256 is not None and not DIGEST.fullmatch(args.sha256):
         raise InstallError("Expected a 64-character SHA-256 digest")
     if args.binary_file and not args.sha256:
@@ -362,6 +366,7 @@ def verify_package(package, version):
 
 def cluster_bundle(package):
     names = ["install-host.sh"]
+    names.extend(name for name in ("install-vip.sh", UNIT, VIP_UNIT) if (package / name).is_file())
     names.extend(name for name in LIMITS.keys() | OPTIONAL_LIMITS.keys()
                  if name.startswith("host/") and (package / name).is_file())
     files = {name: (package / name).read_bytes() for name in sorted(names)}
@@ -372,7 +377,7 @@ def cluster_bundle(package):
     with tarfile.open(fileobj=output, mode="w:gz", format=tarfile.USTAR_FORMAT) as archive:
         for name, data in files.items():
             entry = tarfile.TarInfo(name)
-            entry.mode = 0o755 if name == "install-host.sh" else 0o644
+            entry.mode = 0o755 if name.endswith(".sh") else 0o644
             entry.size = len(data)
             archive.addfile(entry, io.BytesIO(data))
     return output.getvalue()
@@ -617,7 +622,7 @@ def inspect_file(path, limit, *, private=False, executable=False, contents=False
     return None
 
 
-def uses_expected_config(argv):
+def uses_expected_config(argv, expected=None, home_dir=None):
     home, config = None, None
     options = iter(argv[1:])
     for option in options:
@@ -628,7 +633,21 @@ def uses_expected_config(argv):
             config = value if separator else next(options, None)
         else:
             return False
-    return home == os.fsencode(MIHOMO_CONFIG.parent) and config in (None, os.fsencode(MIHOMO_CONFIG))
+    allowed = (os.fsencode(expected),) if expected else (None, os.fsencode(MIHOMO_CONFIG))
+    return home == os.fsencode(home_dir or MIHOMO_CONFIG.parent) and config in allowed
+
+
+def validate_managed_overlay():
+    if not trusted_directory(HOST_MODULE_DIR, os.geteuid()):
+        raise ValueError("Managed Mihomo host module is missing")
+    inspect_file(HOST_MODULE_DIR / "mihomo.py", 256 * 1024)
+    run(sys.executable, "-I", "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+import mihomo
+mihomo._check_subscription_files(mihomo._subscription_state())
+""", str(HOST_MODULE_DIR), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, timeout=12)
 
 
 def detect_mihomo():
@@ -644,7 +663,7 @@ def detect_mihomo():
                     or not all(isinstance(value, str) and DIGEST.fullmatch(value) for value in hashes.values())
                     or not isinstance(owner.get("version"), str) or not TAG.fullmatch(owner["version"])
                     or load != "loaded" or service.get("FragmentPath") != str(MIHOMO_UNIT)
-                    or service.get("DropInPaths") or service.get("NeedDaemonReload") != "no"):
+                    or service.get("NeedDaemonReload") != "no"):
                 return ambiguous
             binary = MIHOMO_BINARIES[0]
             for key, path, limit in (("binary", binary, 96 * 1024 * 1024),
@@ -655,8 +674,21 @@ def detect_mihomo():
             # Operators may edit the managed provider. Its original hash is not
             # proof of current ownership, but it must still be a trusted file.
             inspect_file(MIHOMO_PROVIDER, 4 * 1024 * 1024)
-            if processes and set(processes) != {int(service.get("MainPID", "0"))}:
-                return ambiguous
+            dropins = service.get("DropInPaths", "").split()
+            overlay = None
+            if dropins:
+                expected = MIHOMO_UNIT.with_suffix(".service.d") / "90-nx-network-admin-subscriptions.conf"
+                if dropins != [str(expected)]:
+                    return ambiguous
+                validate_managed_overlay()
+                overlay = MIHOMO_CONFIG.with_name("nx-network-admin-subscriptions.json")
+            if processes:
+                main_pid = int(service.get("MainPID", "0"))
+                if set(processes) != {main_pid}:
+                    return ambiguous
+                live_binary, argv = processes[main_pid]
+                if live_binary != binary or not uses_expected_config(argv, overlay or MIHOMO_CONFIG, MIHOMO_RUNTIME):
+                    return ambiguous
             return "addon-managed", binary
 
         evidence = (*MIHOMO_BINARIES, MIHOMO_CONFIG.parent, MIHOMO_RUNTIME, MIHOMO_UNIT)
@@ -752,6 +784,8 @@ def prepare_local_policy(preflight, package, stage, *, read_only=False):
         if (package / "host/cluster.py").is_file():
             policy["cluster"] = {"allow_create": True}
             policy["wg"]["allow_new_interfaces"] = True
+        if (package / "host/gateway.py").is_file():
+            policy["wg"]["allow_gateway"] = True
     path = stage / "host-policy.json"
     path.write_text(json.dumps(policy, indent=2) + "\n")
     return path, policy
@@ -817,6 +851,8 @@ def install_controller(args, stage, package, preflight):
             helper_options = ["--policy", policy_file]
         if (package / "host/cluster.py").is_file() and preflight[0] == "fresh" and policy.get("cluster", {}).get("allow_create") is True:
             helper_options.append("--cluster-dependencies")
+        if (package / "host/gateway.py").is_file() and preflight[0] == "fresh" and policy.get("wg", {}).get("allow_gateway") is True:
+            helper_options.append("--gateway-dependencies")
         provision_mihomo = should_install_mihomo(args, preflight[0], policy)
         print(f"Local Mihomo: {preflight[0]}", flush=True)
     env, new_claim = environment(args)

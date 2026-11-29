@@ -298,17 +298,18 @@ func createStandbyIdentity(dir string, p clusterInput) (host, string, error) {
 const installEnrollment = `/bin/sh -c 'set -eu
 umask 077
 dir=$(mktemp -d /var/tmp/nx-network-enroll.XXXXXXXX)
-trap "rm -rf -- \"$dir\"" EXIT
+trap "rm -rf -- $dir" EXIT
 trap "exit 1" HUP INT TERM
 cd "$dir"
 tar --no-same-owner --no-same-permissions -xf -
 tar --no-same-owner --no-same-permissions -xzf bundle.tar.gz
 sha256sum -c --status SHA256SUMS
 if test -f create; then set -- --cluster-create; else set --; fi
+if test -f gateway; then set -- "$@" --gateway-dependencies; fi
 /bin/sh ./install-host.sh --mode ssh --policy policy.json --public-key-file controller.pub "$@"
 '`
 
-func enrollStandby(ctx context.Context, dir string, p clusterInput, signer ssh.Signer) (host, error) {
+func enrollStandby(ctx context.Context, dir string, p clusterInput, signer ssh.Signer, enableGateway ...bool) (host, error) {
 	raw, err := readTrustedFile(clusterBundlePath, 2<<20)
 	if err != nil {
 		return host{}, errors.New("На первом узле нет доверенного пакета для подключения резервной машины")
@@ -318,14 +319,22 @@ func enrollStandby(ctx context.Context, dir string, p clusterInput, signer ssh.S
 		return host{}, errors.New("Не удалось создать ограниченный SSH-ключ для резервной машины")
 	}
 	create := p.Mode == "create"
+	gateway := len(enableGateway) > 0 && enableGateway[0]
 	scopes := []string{}
 	if create {
 		scopes = append(scopes, "wireguard")
 	}
+	if p.CopyMihomo {
+		scopes = append(scopes, "mihomo")
+	}
+	wg := map[string]any{"interfaces": []string{p.Interface}, "cluster_vip": p.VIP}
+	if gateway {
+		wg["allow_gateway"] = true
+	}
 	policy, err := json.Marshal(map[string]any{
 		"writes_enabled": create, "write_scopes": scopes,
-		"wg":      map[string]any{"interfaces": []string{p.Interface}, "cluster_vip": p.VIP},
-		"mihomo":  map[string]any{"allow_install": false},
+		"wg":      wg,
+		"mihomo":  map[string]any{"allow_install": p.CopyMihomo},
 		"cluster": map[string]any{"allow_create": create},
 	})
 	if err != nil {
@@ -342,6 +351,12 @@ func enrollStandby(ctx context.Context, dir string, p clusterInput, signer ssh.S
 			name    string
 			content []byte
 		}{"create", nil})
+	}
+	if gateway {
+		files = append(files, struct {
+			name    string
+			content []byte
+		}{"gateway", nil})
 	}
 	var payload bytes.Buffer
 	archive := tar.NewWriter(&payload)

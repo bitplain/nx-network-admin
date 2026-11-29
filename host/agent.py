@@ -15,6 +15,7 @@ STATE = Path("/var/lib/nx-network-agent")
 OBSERVER_STATUS = Path("/var/lib/nx-network-observer/status.json")
 MODULES = Path("/usr/local/lib/nx-network-agent")
 MAX_REQUEST = 65536
+MAX_TRANSFER_REQUEST = 3 * 1024 * 1024 + 65536
 
 METHODS = {
     "wg.inventory": (set(), set()),
@@ -23,6 +24,10 @@ METHODS = {
     "wg.interface.preview": ({"interface", "addresses", "port"}, set()),
     "wg.interface.apply": ({"interface", "addresses", "port", "revision"}, set()),
     "wg.rollback": ({"token"}, set()),
+    "gateway.inventory": (set(), set()),
+    "gateway.preview": ({"interface"}, set()),
+    "gateway.apply": ({"interface", "revision"}, {"token"}),
+    "gateway.rollback": ({"token"}, set()),
     "mihomo.inventory": (set(), set()),
     "mihomo.install.preview": (set(), set()),
     "mihomo.install.apply": ({"revision"}, set()),
@@ -41,6 +46,14 @@ METHODS = {
     "cluster.wg.seal": ({"interface", "certificate"}, set()),
     "cluster.wg.import": ({"interface", "token", "envelope"}, set()),
     "cluster.wg.rollback": ({"interface", "token"}, set()),
+    "cluster.mihomo.inspect": (set(), set()),
+    "cluster.mihomo.prepare": ({"token"}, set()),
+    "cluster.mihomo.seal": ({"certificate", "revision"}, set()),
+    "cluster.mihomo.import": ({"token", "envelope"}, set()),
+    "cluster.mihomo.rollback": ({"token"}, set()),
+    "cluster.ha.install": ({"token", "vip", "primary", "standby", "port", "interface", "primary_leaf",
+                            "standby_leaf", "vip_cert", "vip_key", "peer_public"}, set()),
+    "cluster.ha.rollback": ({"token"}, set()),
 }
 
 
@@ -59,7 +72,7 @@ def policy():
 
 
 def validate(raw):
-    if len(raw) > MAX_REQUEST:
+    if len(raw) > MAX_TRANSFER_REQUEST:
         raise ValueError("request is too large")
     req = json.loads(raw)
     if not isinstance(req, dict) or set(req) != {"version", "op", "args"} or type(req["version"]) is not int or req["version"] != 1:
@@ -68,6 +81,8 @@ def validate(raw):
     args = req["args"]
     if not isinstance(op, str) or op not in METHODS or not isinstance(args, dict):
         raise ValueError("operation is not supported")
+    if len(raw) > MAX_REQUEST and op != "cluster.mihomo.import":
+        raise ValueError("request is too large")
     required, optional = METHODS[op]
     if not required <= args.keys() or not args.keys() <= required | optional:
         raise ValueError("invalid operation arguments")
@@ -153,14 +168,28 @@ def execute(op, args, rules):
         if not isinstance(cluster, dict):
             raise ValueError("invalid cluster host policy")
         writable = rules.get("writes_enabled") is True and cluster.get("allow_create") is True
-        if op != "cluster.inspect" and not writable:
+        if op not in ("cluster.inspect", "cluster.mihomo.inspect") and not writable:
             raise ValueError("host policy does not permit creating a managed VIP")
+        local = (os.environ.get("SUDO_USER", "root") in ("root", "nx-network-admin")
+                 and not os.environ.get("SSH_ORIGINAL_COMMAND"))
+        if op.startswith("cluster.ha."):
+            if op == "cluster.ha.install" and not local:
+                raise ValueError("HA gateway installation requires the local controller")
+            from cluster_ha import handle
+            return handle(op, args, rules, local=local)
+        if op.startswith("cluster.mihomo."):
+            from cluster_mihomo import handle
+            return handle(op, args, rules, local=local)
         if op.startswith("cluster.wg."):
             from cluster_wg import handle
-            local = os.environ.get("SUDO_USER", "root") in ("root", "nx-network-admin")
-            return handle(op, args, rules.get("wg", {}), local=local and not os.environ.get("SSH_ORIGINAL_COMMAND"))
+            return handle(op, args, rules.get("wg", {}), local=local)
         from cluster import handle
         return handle(op, args, writable=writable)
+    if subsystem == "gateway":
+        if op != "gateway.inventory" and not write_allowed(rules, "wg"):
+            raise ValueError("host policy permits read-only WireGuard operations")
+        from gateway import handle
+        return handle(op, args, rules)
     if mutates and not write_allowed(rules, subsystem):
         raise ValueError("host policy permits read-only operations for this subsystem")
     if subsystem == "wg":
@@ -182,7 +211,7 @@ def main():
     os.environ["LC_ALL"] = "C"
     sys.path.insert(0, str(MODULES))
     try:
-        op, args = validate(sys.stdin.buffer.read(MAX_REQUEST + 1))
+        op, args = validate(sys.stdin.buffer.read(MAX_TRANSFER_REQUEST + 1))
         rules = policy()
         if op == "observer.inventory":
             return {"ok": True, "result": observer_status()}

@@ -37,6 +37,8 @@ MANAGED_RUNTIME = Path("/run/nx-managed-mihomo")
 MANAGED_HOME = MANAGED_RUNTIME
 MANAGED_NAME = "nx-network-admin"
 MANAGED_PORT = 7890
+GATEWAY_PORT = 17893
+GATEWAY_STATE = "wireguard-gateway.json"
 SUBSCRIPTION_GROUP = "NX-VPN"
 SUBSCRIPTION_LIMIT = 3
 SUBSCRIPTION_BYTES = 256 * 1024
@@ -833,10 +835,34 @@ def _subscription_payload(digest):
     return STATE_DIR / f"subscription-{digest}.data"
 
 
-def _subscription_config(state, credential_directory):
+def _gateway_enabled():
+    path = STATE_DIR / GATEWAY_STATE
+    if not path.exists() and not path.is_symlink():
+        return False
+    try:
+        state = _object(json.loads(_read(path, private=True, limit=8192)[0]))
+    except FileNotFoundError:
+        return False
+    _require(state.get("phase") in {"preparing", "applied", "reverting"},
+             "Invalid WireGuard gateway state")
+    return state["phase"] != "reverting"
+
+
+def _subscription_config(state, credential_directory, *, gateway_enabled=None):
     config = _yaml_object(_install_content()[MANAGED_CONFIG][0])
     names = sorted(state["subscriptions"])
     config["rules"][0] = f"RULE-SET,{MANAGED_NAME},{_subscription_group(state)}"
+    if gateway_enabled is None:
+        gateway_enabled = _gateway_enabled()
+    if gateway_enabled:
+        config["tproxy-port"] = GATEWAY_PORT
+        config["sniffer"] = {
+            "enable": True, "override-destination": False,
+            "sniff": {"HTTP": {"ports": [80, "8080-8880"]},
+                      "TLS": {"ports": [443, 8443]}, "QUIC": {"ports": [443]}},
+        }
+    if not names:
+        return _json_bytes(config)
     config["proxy-providers"] = {
         f"nx-sub-{name}": {
             "type": "file", "path": str(credential_directory / f"nx-sub-{name}"),
@@ -852,9 +878,11 @@ def _subscription_config(state, credential_directory):
     return _json_bytes(config)
 
 
-def _subscription_files(state):
+def _subscription_files(state, *, gateway_enabled=None):
     config, dropin = _subscription_active_config(), _subscription_dropin()
-    if not state["subscriptions"]:
+    if gateway_enabled is None:
+        gateway_enabled = _gateway_enabled()
+    if not state["subscriptions"] and not gateway_enabled:
         return {config: None, dropin: None}
     lines = [
         "[Service]", "ExecStart=",
@@ -863,9 +891,11 @@ def _subscription_files(state):
         # Subscription-controlled node labels and parse errors must stay out of journald.
         "StandardOutput=null", "StandardError=null",
     ]
+    if gateway_enabled:
+        lines.extend(("AmbientCapabilities=CAP_NET_RAW", "CapabilityBoundingSet=CAP_NET_RAW"))
     for name, entry in sorted(state["subscriptions"].items()):
         lines.append(f"LoadCredential=nx-sub-{name}:{_subscription_payload(entry['digest'])}")
-    return {config: _subscription_config(state, SUBSCRIPTION_CREDENTIALS),
+    return {config: _subscription_config(state, SUBSCRIPTION_CREDENTIALS, gateway_enabled=gateway_enabled),
             dropin: ("\n".join(lines) + "\n").encode()}
 
 
@@ -887,7 +917,7 @@ def _host_config(host):
     config = host.config
     if host.managed:
         _check_subscription_files(host.subscription_state)
-        if host.subscription_state["subscriptions"]:
+        if host.subscription_state["subscriptions"] or _gateway_enabled():
             config = _subscription_active_config()
     return _read(config)[0]
 
@@ -956,7 +986,7 @@ def _read_subscription_payload(entry):
     return body
 
 
-def _validate_subscription_candidate(state):
+def _validate_subscription_candidate(state, *, gateway_enabled=None):
     if not state["subscriptions"]:
         return
     with tempfile.TemporaryDirectory(prefix="validate-subscription-", dir=STATE_DIR) as directory:
@@ -964,7 +994,7 @@ def _validate_subscription_candidate(state):
         for name, entry in state["subscriptions"].items():
             _write(home / f"nx-sub-{name}", _read_subscription_payload(entry))
         config = home / "config.json"
-        _write(config, _subscription_config(state, home))
+        _write(config, _subscription_config(state, home, gateway_enabled=gateway_enabled))
         env = {**COMMAND_ENV, "SAFE_PATHS": str(MANAGED_CONFIG.parent)}
         with _open(MANAGED_BINARY, limit=BINARY_LIMIT):
             result = _command((MANAGED_BINARY, "-t", "-d", home, "-f", config), check=False, env=env)
@@ -1147,6 +1177,9 @@ def _installed_health(group="DIRECT"):
                 settings = _controller_request(controller, "GET", "/configs")
                 _require(settings.get("mixed-port") == MANAGED_PORT and settings.get("allow-lan") is False,
                          "Managed Mihomo proxy is not listening on loopback")
+                if _gateway_enabled():
+                    _require(settings.get("tproxy-port") == GATEWAY_PORT,
+                             "Mihomo transparent listener is not configured")
                 _check_runtime(controller, MANAGED_NAME, {"group": group},
                                len(_provider_rules(_read(MANAGED_PROVIDER)[0])))
                 return
@@ -1157,6 +1190,7 @@ def _installed_health(group="DIRECT"):
 
 
 def _restore_install(transaction, *, pending=False):
+    _require(not _gateway_enabled(), "Disable the WireGuard gateway before restoring Mihomo")
     paths = _install_paths()
     for key, path in paths.items():
         if pending and not path.exists() and not path.is_symlink():
@@ -1185,7 +1219,7 @@ def _restore_install(transaction, *, pending=False):
     _sync_dir(STATE_DIR)
 
 
-def _apply_install(host, args):
+def _apply_install(host, args, *, token=None):
     plan = _plan_install(host)
     _require(args["revision"] == plan["revision"], "Mihomo install preview is stale")
     if host.managed:
@@ -1201,7 +1235,7 @@ def _apply_install(host, args):
     files = _install_content()
     files[MANAGED_BINARY] = (binary, 0o755)
     transaction = {
-        "kind": "install", "status": "pending", "token": secrets.token_hex(16),
+        "kind": "install", "status": "pending", "token": token or secrets.token_hex(16),
         "version": RELEASE,
         "files": {name: _digest(files[path][0]) for name, path in _install_paths().items()},
     }

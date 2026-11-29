@@ -32,12 +32,16 @@ type clusterInput struct {
 	VIP            string `json:"vip"`
 	Interface      string `json:"interface"`
 	VRID           int    `json:"vrid"`
+	CopyMihomo     bool   `json:"copy_mihomo,omitempty"`
+	AdminVIP       bool   `json:"admin_vip,omitempty"`
+	PrimarySSHPort int    `json:"primary_ssh_port,omitempty"`
 }
 
 type clusterEnrollment struct {
-	Cluster clusterInput `json:"cluster"`
-	LocalID string       `json:"local_id"`
-	Remote  host         `json:"standby"`
+	Cluster        clusterInput `json:"cluster"`
+	LocalID        string       `json:"local_id"`
+	Remote         host         `json:"standby"`
+	VIPFingerprint string       `json:"vip_fingerprint,omitempty"`
 }
 
 type clusterFacts struct {
@@ -65,6 +69,7 @@ type clusterPreview struct {
 	VRID           int       `json:"vrid,omitempty"`
 	Owner          string    `json:"owner,omitempty"`
 	Steps          []string  `json:"steps"`
+	AdminURL       string    `json:"admin_url,omitempty"`
 }
 
 type clusterDraft struct {
@@ -74,6 +79,8 @@ type clusterDraft struct {
 	Signer   ssh.Signer
 	Expected [2]string
 	Clone    bool
+	Mihomo   clusterMihomoFacts
+	Gateway  bool
 }
 
 type clusterView struct {
@@ -87,6 +94,8 @@ type clusterView struct {
 	StandbyReadOnly bool     `json:"standby_read_only,omitempty"`
 	ReadOnly        bool     `json:"read_only,omitempty"`
 	Unreachable     []string `json:"unreachable,omitempty"`
+	AdminURL        string   `json:"admin_url,omitempty"`
+	VIPFingerprint  string   `json:"vip_fingerprint,omitempty"`
 }
 
 func realLANAddress(raw string) bool {
@@ -110,6 +119,12 @@ func (p clusterInput) validate() error {
 	}
 	if p.Mode == "create" && (p.VRID < 1 || p.VRID > 255) {
 		return errors.New("VRRP ID должен быть от 1 до 255")
+	}
+	if p.Mode == "adopt" && (p.CopyMihomo || p.AdminVIP) {
+		return errors.New("Перенос конфигурации и установка админок доступны при создании новой пары")
+	}
+	if p.AdminVIP && (p.PrimarySSHPort < 0 || p.PrimarySSHPort > 65535) {
+		return errors.New("Укажите корректный SSH-порт первого узла")
 	}
 	_, err := parseHostKey(p.HostKey)
 	return err
@@ -141,6 +156,11 @@ func (c *controller) lookupHost(id string) (host, bool) {
 func (c *controller) standbyReadOnly(id string) bool {
 	current := c.enrolled.Load()
 	return current != nil && current.Remote.ID == id && current.Cluster.Mode == "adopt"
+}
+
+func (c *controller) readOnly() bool {
+	current := c.enrolled.Load()
+	return c.cfg.ReadOnly || (current != nil && current.Cluster.AdminVIP)
 }
 
 func (c *controller) registeredHosts() []host {
@@ -200,7 +220,7 @@ func clusterOwner(first, second bool, a, b string) (string, string) {
 
 func (c *controller) clusterStatus(ctx context.Context) clusterView {
 	pair := c.clusterConfig()
-	view := clusterView{Configured: len(pair.Hosts) == 2, Hosts: pair.Hosts, Interface: pair.Interface, VIP: pair.VIP, Status: "standalone", ReadOnly: c.cfg.ReadOnly}
+	view := clusterView{Configured: len(pair.Hosts) == 2, Hosts: pair.Hosts, Interface: pair.Interface, VIP: pair.VIP, Status: "standalone", ReadOnly: c.readOnly()}
 	if !view.Configured {
 		view.Hosts = []string{}
 		return view
@@ -232,10 +252,14 @@ func (c *controller) clusterStatus(ctx context.Context) clusterView {
 	} else {
 		view.Mode = current.Cluster.Mode
 		view.StandbyReadOnly = view.Mode == "adopt"
+		if current.Cluster.AdminVIP {
+			view.AdminURL = c.clusterAdminURL(current.Cluster)
+			view.VIPFingerprint = current.VIPFingerprint
+		}
 	}
 	if failures[0] == nil && failures[1] == nil {
 		view.Owner, view.Status = clusterOwner(active[0], active[1], pair.Hosts[0], pair.Hosts[1])
-	} else if c.cfg.ReadOnly {
+	} else if c.readOnly() {
 		for i, failure := range failures {
 			if failure != nil {
 				view.Unreachable = append(view.Unreachable, pair.Hosts[i])
@@ -311,6 +335,27 @@ func (c *controller) previewCluster(ctx context.Context, input clusterInput) (cl
 	if err != nil {
 		return clusterPreview{}, err
 	}
+	var mihomo clusterMihomoFacts
+	var gateway bool
+	if input.CopyMihomo {
+		mihomo, gateway, err = c.clusterProfile(ctx, local, input.Interface)
+		if err != nil {
+			return clusterPreview{}, err
+		}
+	} else if input.Mode == "create" {
+		configured, err := c.clusterGateway(ctx, local, input.Interface)
+		if err != nil {
+			return clusterPreview{}, err
+		}
+		if configured {
+			return clusterPreview{}, errors.New("Для маршрута WireGuard через Mihomo включите перенос профиля Mihomo")
+		}
+	}
+	if input.AdminVIP {
+		if err := c.clusterAdminPreflight(ctx, input, signer); err != nil {
+			return clusterPreview{}, err
+		}
+	}
 	view := clusterPreview{
 		ID: rand.Text(), ExpiresAt: time.Now().Add(5 * time.Minute), Mode: input.Mode,
 		Address: input.Address, PrimaryAddress: input.PrimaryAddress, VIP: input.VIP,
@@ -324,10 +369,21 @@ func (c *controller) previewCluster(ctx context.Context, input clusterInput) (cl
 		if clone {
 			view.Steps = append(view.Steps, "Передать управляемый интерфейс WireGuard резервному узлу в зашифрованном виде")
 		}
+		if input.CopyMihomo {
+			view.Steps = append(view.Steps, fmt.Sprintf("Перенести на резерв подписки Mihomo (%d), правила (%d) и режим маршрутизации", mihomo.Subscriptions, mihomo.Rules))
+		}
+		if gateway {
+			view.Steps = append(view.Steps, "Настроить на резерве маршрут WireGuard через Mihomo")
+		}
 		view.Steps = append(view.Steps, "Проверить и подготовить Keepalived на обеих машинах", "Запустить основной узел, затем резервный и подтвердить владельца VIP")
+		if input.AdminVIP {
+			view.AdminURL = c.clusterAdminURL(input)
+			view.Steps = append(view.Steps, "Установить админку на резерве и настроить единый HTTPS-вход по VIP в режиме чтения")
+		}
 	}
 	c.mu.Lock()
-	c.clusterDraft = &clusterDraft{View: view, Desired: input, Local: local, Signer: signer, Expected: [2]string{primary.Revision, standby.Revision}, Clone: clone}
+	c.clusterDraft = &clusterDraft{View: view, Desired: input, Local: local, Signer: signer,
+		Expected: [2]string{primary.Revision, standby.Revision}, Clone: clone, Mihomo: mihomo, Gateway: gateway}
 	c.mu.Unlock()
 	time.AfterFunc(time.Until(view.ExpiresAt), func() {
 		c.mu.Lock()
@@ -370,6 +426,23 @@ func (c *controller) applyCluster(id string) (clusterView, error) {
 	if first.Revision != plan.Expected[0] || second.Revision != plan.Expected[1] {
 		return clusterView{}, errors.New("Состояние узла изменилось после предпросмотра")
 	}
+	if input.CopyMihomo {
+		profile, gateway, err := c.clusterProfile(ctx, plan.Local, input.Interface)
+		if err != nil {
+			return clusterView{}, err
+		}
+		if profile.Revision != plan.Mihomo.Revision || gateway != plan.Gateway {
+			return clusterView{}, errors.New("Профиль Mihomo или маршрут WireGuard изменился после предпросмотра")
+		}
+	} else if input.Mode == "create" {
+		configured, err := c.clusterGateway(ctx, plan.Local, input.Interface)
+		if err != nil {
+			return clusterView{}, err
+		}
+		if configured {
+			return clusterView{}, errors.New("Маршрут WireGuard через Mihomo изменился после предпросмотра")
+		}
+	}
 
 	row := job{jobView: jobView{ID: id, Kind: "cluster." + input.Mode, Status: "applying", CreatedAt: time.Now(), Summary: "Подключить резервный узел"}}
 	if err := c.journal.save(row); err != nil {
@@ -382,7 +455,7 @@ func (c *controller) applyCluster(id string) (clusterView, error) {
 			row.Status = "rolled_back"
 			if !c.rollbackCluster(current, &row) {
 				row.Status = "rollback_failed"
-				applyErr = fmt.Errorf("%w. Один из узлов не подтвердил откат Keepalived", applyErr)
+				applyErr = fmt.Errorf("%w. Один из узлов не подтвердил откат изменений", applyErr)
 			}
 		}
 		if errors.Is(applyErr, errRPC) && row.Status != "rolled_back" {
@@ -404,7 +477,7 @@ func (c *controller) enrollCluster(ctx context.Context, plan *clusterDraft, row 
 	view := clusterView{}
 	current := clusterEnrollment{Cluster: input, LocalID: plan.Local.ID}
 	var err error
-	current.Remote, err = enrollStandby(ctx, c.cfg.StateDir, input, plan.Signer)
+	current.Remote, err = enrollStandby(ctx, c.cfg.StateDir, input, plan.Signer, plan.Gateway)
 	if err != nil {
 		return current, view, err
 	}
@@ -434,6 +507,16 @@ func (c *controller) enrollCluster(ctx context.Context, plan *clusterDraft, row 
 			}
 			if again, pairErr := validateClusterPair(input, first, second); again || pairErr != nil {
 				return current, view, errors.New("Резервный узел не подтвердил перенесённый интерфейс WireGuard")
+			}
+		}
+		if input.CopyMihomo {
+			if err := c.cloneClusterMihomo(ctx, targets, plan.Mihomo, row); err != nil {
+				return current, view, err
+			}
+		}
+		if plan.Gateway {
+			if err := c.cloneClusterGateway(ctx, targets[1], input.Interface, row); err != nil {
+				return current, view, err
 			}
 		}
 		revisions := [2]string{first.Revision, second.Revision}
@@ -466,6 +549,14 @@ func (c *controller) enrollCluster(ctx context.Context, plan *clusterDraft, row 
 	view, err = c.confirmCluster(ctx, current, targets)
 	if err != nil {
 		return current, view, err
+	}
+	if input.AdminVIP {
+		fingerprint, err := c.installClusterAdmin(ctx, plan, targets, row)
+		if err != nil {
+			return current, view, err
+		}
+		current.VIPFingerprint = fingerprint
+		view.ReadOnly, view.AdminURL, view.VIPFingerprint = true, c.clusterAdminURL(input), fingerprint
 	}
 	raw, err := json.Marshal(current)
 	if err != nil || writePrivateFile(filepath.Join(c.cfg.StateDir, "cluster.json"), raw) != nil {
@@ -529,8 +620,19 @@ func (c *controller) rollbackCluster(current clusterEnrollment, row *job) bool {
 		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		var result map[string]any
 		op, args := "cluster.rollback", map[string]any{"token": item.Token}
-		if token, wg := strings.CutPrefix(item.Token, "wg:"); wg {
-			op, args = "cluster.wg.rollback", map[string]any{"interface": current.Cluster.Interface, "token": token}
+		if kind, token, tagged := strings.Cut(item.Token, ":"); tagged {
+			args["token"] = token
+			switch kind {
+			case "wg":
+				op = "cluster.wg.rollback"
+				args["interface"] = current.Cluster.Interface
+			case "mihomo":
+				op = "cluster.mihomo.rollback"
+			case "gateway":
+				op = "gateway.rollback"
+			case "ha":
+				op = "cluster.ha.rollback"
+			}
 		}
 		err := c.rpc(ctx, target, op, args, &result)
 		cancel()
