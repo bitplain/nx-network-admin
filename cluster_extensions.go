@@ -175,6 +175,15 @@ type clusterAdminBackend struct {
 }
 
 const primaryHostKeyPath = "/etc/ssh/ssh_host_ed25519_key.pub"
+const clusterFakeIPKernel = "/opt/nx-network-admin/mihomo-ha"
+
+func clusterFakeIPPackage() ([]byte, error) {
+	kernel, err := readTrustedFile(clusterFakeIPKernel, 60<<20)
+	if err != nil || !bytes.HasPrefix(kernel, []byte("\x7fELF")) {
+		return nil, errors.New("В проверенном пакете нет ядра для совместного Fake-IP")
+	}
+	return kernel, nil
+}
 
 func (p clusterInput) primarySSHPort() int {
 	if p.PrimarySSHPort == 0 {
@@ -300,6 +309,8 @@ type clusterAdminReplica struct {
 	VIPCert      string `json:"vip_cert"`
 	VIPKey       string `json:"vip_key"`
 	BinaryDigest string `json:"binary_digest"`
+	FakeIPToken  string `json:"fakeip_token,omitempty"`
+	MihomoDigest string `json:"mihomo_digest,omitempty"`
 }
 
 const runReplicaInstall = `/bin/sh -c 'set -eu
@@ -312,7 +323,7 @@ tar --no-same-owner --no-same-permissions -xf -
 /usr/bin/python3 /usr/local/lib/nx-network-agent/cluster_ha.py "$dir"
 '`
 
-func installAdminReplica(ctx context.Context, p clusterInput, signer ssh.Signer, cfg clusterAdminReplica, binary, bundle []byte) error {
+func installAdminReplica(ctx context.Context, p clusterInput, signer ssh.Signer, cfg clusterAdminReplica, binary, bundle, kernel []byte) error {
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		return err
@@ -321,10 +332,17 @@ func installAdminReplica(ctx context.Context, p clusterInput, signer ssh.Signer,
 	var payload bytes.Buffer
 	archive := tar.NewWriter(&payload)
 	defer func() { clear(payload.Bytes()) }()
-	for _, entry := range []struct {
+	files := []struct {
 		name string
 		data []byte
-	}{{"replica.json", raw}, {"nx-network-admin", binary}, {"bundle.tar.gz", bundle}} {
+	}{{"replica.json", raw}, {"nx-network-admin", binary}, {"bundle.tar.gz", bundle}}
+	if len(kernel) != 0 {
+		files = append(files, struct {
+			name string
+			data []byte
+		}{"mihomo-ha", kernel})
+	}
+	for _, entry := range files {
 		if err = archive.WriteHeader(&tar.Header{Name: entry.name, Mode: 0600, Size: int64(len(entry.data))}); err != nil {
 			return err
 		}
@@ -352,6 +370,22 @@ func (c *controller) installClusterAdmin(ctx context.Context, plan *clusterDraft
 	bundle, err := readTrustedFile(clusterBundlePath, 2<<20)
 	if err != nil {
 		return "", errors.New("На первом узле нет доверенного пакета для второй админки")
+	}
+	var kernel []byte
+	var cacheToken, kernelDigest string
+	if plan.Gateway.DNSMode == "fake-ip" {
+		kernel, err = clusterFakeIPPackage()
+		if err != nil {
+			return "", err
+		}
+		digest := sha256.Sum256(kernel)
+		kernelDigest = hex.EncodeToString(digest[:])
+		var secret [32]byte
+		if _, err := rand.Read(secret[:]); err != nil {
+			return "", err
+		}
+		cacheToken = hex.EncodeToString(secret[:])
+		clear(secret[:])
 	}
 	standbyCert, standbyKey, _, err := clusterCertificate(p.Address)
 	if err != nil {
@@ -395,7 +429,8 @@ func (c *controller) installClusterAdmin(ctx context.Context, plan *clusterDraft
 		PasswordHash: c.cfg.PasswordHash, PrimaryHost: authorizedKey(primary.host), PeerKey: string(key),
 		PrimaryLeaf: string(primary.leaf), StandbyLeaf: string(standbyCert), StandbyKey: string(standbyKey),
 		VIPCert: string(vipCert), VIPKey: string(vipKey), BinaryDigest: hex.EncodeToString(signed[:]),
-	}, binary, bundle); err != nil {
+		FakeIPToken: cacheToken, MihomoDigest: kernelDigest,
+	}, binary, bundle, kernel); err != nil {
 		return "", fmt.Errorf("Установка аддона на резерве: %w", err)
 	}
 	primaryToken := clusterToken()
@@ -405,16 +440,34 @@ func (c *controller) installClusterAdmin(ctx context.Context, plan *clusterDraft
 	var result struct {
 		Installed bool `json:"installed"`
 	}
-	if err := c.rpc(ctx, targets[0], "cluster.ha.install", map[string]any{
+	primaryArgs := map[string]any{
 		"token": primaryToken, "vip": p.VIP, "primary": p.PrimaryAddress, "standby": p.Address,
 		"port": primary.port, "interface": p.Interface, "primary_leaf": string(primary.leaf),
 		"standby_leaf": string(standbyCert), "vip_cert": string(vipCert), "vip_key": string(vipKey),
 		"peer_public": authorizedKey(peerKey),
-	}, &result); err != nil {
+	}
+	if cacheToken != "" {
+		primaryArgs["fakeip_token"] = cacheToken
+	}
+	if err := c.rpc(ctx, targets[0], "cluster.ha.install", primaryArgs, &result); err != nil {
 		return "", fmt.Errorf("Подключение общего HTTPS-адреса: %w", err)
 	}
 	if !result.Installed {
 		return "", errRPC
+	}
+	if cacheToken != "" {
+		for _, i := range [2]int{1, 0} {
+			token := [2]string{primaryToken, standbyToken}[i]
+			var activated struct {
+				Active bool `json:"activated"`
+			}
+			if err := c.rpc(ctx, targets[i], "cluster.ha.activate", map[string]any{"token": token}, &activated); err != nil {
+				return "", fmt.Errorf("Включение совместного Fake-IP: %w", err)
+			}
+			if !activated.Active {
+				return "", errRPC
+			}
+		}
 	}
 	if _, err := runEnrollmentSSH(ctx, p, plan.Signer,
 		"/usr/bin/python3 /usr/local/lib/nx-network-agent/cluster_ha.py --verify-peer", nil); err != nil {

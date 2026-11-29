@@ -39,6 +39,11 @@ MANAGED_NAME = "nx-network-admin"
 MANAGED_PORT = 7890
 GATEWAY_PORT = 17893
 GATEWAY_DNS_PORT = 17853
+FAKEIP_MARKER = Path("/etc/nx-network-fakeip/active")
+FAKEIP_SOCKET = "/run/nx-network-fakeip/mapper.sock"
+FAKEIP_UNIT = "nx-network-fakeip.service"
+FAKEIP_GROUP = "nx-network-fakeip"
+FAKEIP_STANDALONE_RANGE = "198.18.0.1/18"
 GATEWAY_FAKE_IP_RANGE = "198.18.0.1/16"
 GATEWAY_DOH = "https://1.1.1.1/dns-query"
 GATEWAY_DNS_PROBE = "nx-network-admin-ready.invalid"
@@ -868,12 +873,26 @@ def _gateway_options(enabled, dns):
     return True, {**settings, "interface": state["interface"]}
 
 
+def _supports_fakeip_ha():
+    manifest = _owned_manifest()
+    return manifest is not None and manifest.get("fakeip_standalone_range") == FAKEIP_STANDALONE_RANGE
+
+
+def _fakeip_marker_active():
+    if not FAKEIP_MARKER.exists() and not FAKEIP_MARKER.is_symlink():
+        return False
+    marker, _ = _read(FAKEIP_MARKER, limit=16, private=True)
+    _require(marker == b"active\n", "Invalid managed Fake-IP activation marker")
+    return True
+
+
 def _managed_gateway_dns(config, settings):
     address = str(ipaddress.IPv4Address(settings["address"]))
     _require(settings["mode"] == "fake-ip", "Invalid WireGuard gateway DNS mode")
+    dns_range = FAKEIP_STANDALONE_RANGE if _supports_fakeip_ha() and not _fakeip_marker_active() else GATEWAY_FAKE_IP_RANGE
     config["dns"] = {
         "enable": True, "ipv6": False, "listen": f"{address}:{GATEWAY_DNS_PORT}",
-        "enhanced-mode": "fake-ip", "fake-ip-range": GATEWAY_FAKE_IP_RANGE,
+        "enhanced-mode": "fake-ip", "fake-ip-range": dns_range,
         "fake-ip-filter-mode": "rule", "fake-ip-ttl": 5,
         "fake-ip-filter": [f"RULE-SET,{MANAGED_NAME},fake-ip", "MATCH,real-ip"],
         "default-nameserver": ["1.1.1.1"], "nameserver": [GATEWAY_DOH],
@@ -936,6 +955,9 @@ def _subscription_files(state, *, gateway_enabled=None, gateway_dns=None):
                  "Invalid WireGuard interface for the DNS listener")
         unit = f"wg-quick@{interface}.service"
         lines.extend(("", "[Unit]", f"Wants={unit}", f"After={unit}"))
+        if _fakeip_marker_active():
+            lines.extend((f"Wants={FAKEIP_UNIT}", f"After={FAKEIP_UNIT}", "", "[Service]",
+                          f"Environment=NX_FAKEIP_SOCKET={FAKEIP_SOCKET}", f"SupplementaryGroups={FAKEIP_GROUP}"))
     return {config: _subscription_config(state, SUBSCRIPTION_CREDENTIALS, gateway_enabled=gateway_enabled,
                                          gateway_dns=gateway_dns),
             dropin: ("\n".join(lines) + "\n").encode()}
@@ -1295,7 +1317,7 @@ def _apply_install(host, args, *, token=None):
         _systemctl("enable", "--now", "mihomo.service", timeout=30)
         _installed_health()
         _write(STATE_DIR / "installation.json", _json_bytes({
-            "version": RELEASE, "files": transaction["files"],
+            "version": RELEASE, "files": transaction["files"], "fakeip_standalone_range": FAKEIP_STANDALONE_RANGE,
         }))
     except (ValueError, OSError) as error:
         try:

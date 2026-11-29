@@ -325,6 +325,19 @@ func main() {
 		fmt.Println("0.1.7")
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "fakeip-broker" {
+		flags := flag.NewFlagSet("fakeip-broker", flag.ExitOnError)
+		filename := flags.String("config", "/etc/nx-network-fakeip/config.json", "private Fake-IP broker configuration")
+		check := flags.Bool("check", false, "validate configuration without listening")
+		_ = flags.Parse(os.Args[2:])
+		if flags.NArg() != 0 {
+			log.Fatal("Unexpected Fake-IP broker arguments")
+		}
+		if err := runFakeIPBroker(*filename, *check); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "replica-update" {
 		flags := flag.NewFlagSet("replica-update", flag.ExitOnError)
 		filename := flags.String("config", "/etc/nx-network-admin/controller.json", "private controller config")

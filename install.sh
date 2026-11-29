@@ -99,11 +99,13 @@ ACCOUNT = "nx-network-admin"
 UNIT = ACCOUNT + ".service"
 UNIT_PATH = Path("/etc/systemd/system") / UNIT
 VIP_UNIT = ACCOUNT + "-vip.service"
+FAKEIP_UNIT = "nx-network-fakeip.service"
 VIP_UNIT_PATH = UNIT_PATH.with_name(VIP_UNIT)
 VIP_CONFIG_DIR = Path("/etc/nx-network-vip")
 BINARY_PATH = Path("/usr/local/sbin") / ACCOUNT
 BUNDLE_DIR = Path("/opt") / ACCOUNT
 CLUSTER_BUNDLE = BUNDLE_DIR / "cluster-bundle.tar.gz"
+HA_CORE_PATH = BUNDLE_DIR / "mihomo-ha"
 CONFIG_DIR = Path("/etc") / ACCOUNT
 STATE_DIR = Path("/var/lib") / ACCOUNT
 CONFIG = CONFIG_DIR / "controller.json"
@@ -155,6 +157,8 @@ OPTIONAL_LIMITS = {
     "install-observer.sh": 128 * 1024,
     "install-vip.sh": 128 * 1024,
     VIP_UNIT: 16 * 1024,
+    FAKEIP_UNIT: 16 * 1024,
+    "mihomo-ha": 60 * 1024 * 1024,
     "nx-network-observer.service": 16 * 1024,
     "observer.example.json": 64 * 1024,
     "SHA256SUMS.sig": 1024,
@@ -385,7 +389,7 @@ def verify_package(package, version):
 
 def cluster_bundle(package):
     names = ["install-host.sh"]
-    names.extend(name for name in ("install-vip.sh", UNIT, VIP_UNIT) if (package / name).is_file())
+    names.extend(name for name in ("install-vip.sh", UNIT, VIP_UNIT, FAKEIP_UNIT) if (package / name).is_file())
     names.extend(name for name in LIMITS.keys() | OPTIONAL_LIMITS.keys()
                  if name.startswith("host/") and (package / name).is_file())
     files = {name: (package / name).read_bytes() for name in sorted(names)}
@@ -1006,6 +1010,10 @@ def install_controller(args, stage, package, preflight):
     run("install", "-d", "-o", ACCOUNT, "-g", ACCOUNT, "-m", "0700", STATE_DIR)
     run("install", "-d", "-o", "root", "-g", ACCOUNT, "-m", "0750", CONFIG_DIR)
     updates[BINARY_PATH] = (binary.read_bytes(), 0o755)
+    if (package / "mihomo-ha").is_file():
+        if not (package / "SHA256SUMS.sig").is_file():
+            raise InstallError("The bundled Mihomo build must be signed")
+        updates[HA_CORE_PATH] = ((package / "mihomo-ha").read_bytes(), 0o755)
     if (package / "host/cluster.py").is_file():
         updates[CLUSTER_BUNDLE] = (cluster_bundle(package), 0o644)
     updates[UNIT_PATH] = ((package / UNIT).read_bytes(), 0o644)

@@ -13,7 +13,8 @@ class GatewayTests(unittest.TestCase):
     def test_dns_config_is_bound_to_wireguard_ipv4_and_selective(self):
         state = mihomo._empty_subscriptions()
         dns = {"mode": "fake-ip", "address": "10.77.4.1", "interface": "wg-nx-lab", "lan": None}
-        files = mihomo._subscription_files(state, gateway_enabled=True, gateway_dns=dns)
+        with patch.object(mihomo, "_supports_fakeip_ha", return_value=False):
+            files = mihomo._subscription_files(state, gateway_enabled=True, gateway_dns=dns)
         config = json.loads(files[mihomo._subscription_active_config()])
         dns_config = config["dns"]
         self.assertEqual(dns_config["listen"], "10.77.4.1:17853")
@@ -91,12 +92,22 @@ class GatewayTests(unittest.TestCase):
         dns = {"mode": "fake-ip", "address": "10.77.4.1", "interface": "wg-nx-lab", "lan": None}
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(mihomo, "STATE_DIR", Path(directory).resolve()), \
+                    patch.object(mihomo, "_supports_fakeip_ha", return_value=False), \
                     patch.object(mihomo, "_open", return_value=nullcontext()), \
                     patch.object(mihomo, "_command", return_value=SimpleNamespace(returncode=0)) as run:
                 mihomo._validate_subscription_candidate(state, gateway_enabled=True, gateway_dns=dns)
                 args, kwargs = run.call_args
                 self.assertEqual(args[0][1], "-t")
                 self.assertEqual(kwargs["env"]["SAFE_PATHS"], str(mihomo.MANAGED_CONFIG.parent))
+
+    def test_fakeip_broker_uses_full_pool_only_when_enabled(self):
+        dns = {"mode": "fake-ip", "address": "10.77.4.1", "interface": "wg-nx-lab", "lan": None}
+        with patch.object(mihomo, "_supports_fakeip_ha", return_value=True):
+            for active, pool in ((False, "198.18.0.1/18"), (True, "198.18.0.1/16")):
+                with self.subTest(active=active), patch.object(mihomo, "_fakeip_marker_active", return_value=active):
+                    config = {}
+                    mihomo._managed_gateway_dns(config, dns)
+                    self.assertEqual(config["dns"]["fake-ip-range"], pool)
 
     def test_packet_capture_is_scoped_and_fails_closed(self):
         rule = gateway._nft_script("wg-nx-lab", ["10.77.4.0/24"], "a" * 32)

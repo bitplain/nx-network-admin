@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-const replicaUpdateArchiveLimit = 16 << 20
+const replicaUpdateArchiveLimit = 40 << 20
 
 var replicaUpdateTag = regexp.MustCompile(`^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)
 
@@ -61,7 +61,7 @@ func (c *controller) relayReplicaUpdate(ctx context.Context, tag string, archive
 		return errors.New("Не удалось прочитать архив обновления резерва")
 	}
 	if len(packageData) > replicaUpdateArchiveLimit || !bytes.HasPrefix(packageData, []byte{0x1f, 0x8b}) {
-		return errors.New("Ожидался gzip-архив обновления резерва размером до 16 МиБ")
+		return errors.New("Ожидался gzip-архив обновления резерва размером до 40 МиБ")
 	}
 	var reply struct {
 		Version string `json:"version"`

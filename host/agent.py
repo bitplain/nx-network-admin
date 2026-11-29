@@ -16,7 +16,7 @@ OBSERVER_STATUS = Path("/var/lib/nx-network-observer/status.json")
 MODULES = Path("/usr/local/lib/nx-network-agent")
 MAX_REQUEST = 65536
 MAX_TRANSFER_REQUEST = 3 * 1024 * 1024 + 65536
-MAX_UPDATE_REQUEST = ((16 * 1024 * 1024 + 2) // 3) * 4 + 8192
+MAX_UPDATE_REQUEST = ((40 * 1024 * 1024 + 2) // 3) * 4 + 8192
 
 METHODS = {
     "wg.inventory": (set(), set()),
@@ -54,7 +54,8 @@ METHODS = {
     "cluster.mihomo.import": ({"token", "envelope"}, set()),
     "cluster.mihomo.rollback": ({"token"}, set()),
     "cluster.ha.install": ({"token", "vip", "primary", "standby", "port", "interface", "primary_leaf",
-                            "standby_leaf", "vip_cert", "vip_key", "peer_public"}, set()),
+                            "standby_leaf", "vip_cert", "vip_key", "peer_public"}, {"fakeip_token"}),
+    "cluster.ha.activate": ({"token"}, set()),
     "cluster.ha.rollback": ({"token"}, set()),
     "cluster.update.install": ({"version", "archive"}, set()),
 }

@@ -1,0 +1,405 @@
+diff --git a/component/fakeip/ha_broker.go b/component/fakeip/ha_broker.go
+new file mode 100644
+index 0000000..bf6828b
+--- /dev/null
++++ b/component/fakeip/ha_broker.go
+@@ -0,0 +1,119 @@
++// Optional transport to the authoritative NX-managed Fake-IP registry.
++package fakeip
++
++import (
++	"bufio"
++	"encoding/json"
++	"errors"
++	"net"
++	"net/netip"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++)
++
++const brokerDeadline = 2 * time.Second
++
++var (
++	brokerPool      = netip.MustParsePrefix("198.18.0.0/16")
++	brokerFirst     = netip.MustParseAddr("198.18.0.4")
++	brokerBroadcast = netip.MustParseAddr("198.18.255.255")
++)
++
++type haBroker struct {
++	path string
++}
++
++type brokerRequest struct {
++	Op   string `json:"op"`
++	Host string `json:"host,omitempty"`
++	IP   string `json:"ip,omitempty"`
++}
++
++type brokerReply struct {
++	IP    string `json:"ip"`
++	Host  string `json:"host"`
++	Error string `json:"error"`
++}
++
++func BrokerEnabled() bool {
++	return os.Getenv("NX_FAKEIP_SOCKET") != ""
++}
++
++func newBroker(prefix netip.Prefix) (*haBroker, error) {
++	path := os.Getenv("NX_FAKEIP_SOCKET")
++	if path == "" || !prefix.Addr().Is4() {
++		return nil, nil
++	}
++	if prefix.Masked() != brokerPool {
++		return nil, errors.New("NX Fake-IP broker requires the managed IPv4 pool")
++	}
++	if !filepath.IsAbs(path) || filepath.Clean(path) != path || len(path) > 103 ||
++		strings.ContainsAny(path, "\x00\r\n") {
++		return nil, errors.New("invalid NX Fake-IP broker socket path")
++	}
++	return &haBroker{path: path}, nil
++}
++
++func brokerAddress(ip netip.Addr) bool {
++	return brokerPool.Contains(ip) && !ip.Less(brokerFirst) && ip.Less(brokerBroadcast)
++}
++
++func brokerHostValid(host string) bool {
++	if len(host) == 0 || len(host) > 253 || strings.TrimSuffix(host, ".") != host {
++		return false
++	}
++	for _, c := range []byte(host) {
++		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' {
++			continue
++		}
++		return false
++	}
++	return true
++}
++
++func (b *haBroker) call(request brokerRequest) (brokerReply, bool) {
++	var reply brokerReply
++	deadline := time.Now().Add(brokerDeadline)
++	conn, err := net.DialTimeout("unix", b.path, time.Until(deadline))
++	if err != nil {
++		return reply, false
++	}
++	defer conn.Close()
++	if conn.SetDeadline(deadline) != nil || json.NewEncoder(conn).Encode(request) != nil {
++		return reply, false
++	}
++	body, err := bufio.NewReaderSize(conn, 4096).ReadSlice('\n')
++	if err != nil || json.Unmarshal(body, &reply) != nil || reply.Error != "" {
++		return brokerReply{}, false
++	}
++	return reply, true
++}
++
++func (b *haBroker) lookup(host string) netip.Addr {
++	host = strings.ToLower(strings.TrimSuffix(host, "."))
++	if !brokerHostValid(host) {
++		return netip.Addr{}
++	}
++	reply, ok := b.call(brokerRequest{Op: "allocate", Host: host})
++	if !ok || reply.Host != "" {
++		return netip.Addr{}
++	}
++	ip, err := netip.ParseAddr(reply.IP)
++	if err != nil || !brokerAddress(ip) {
++		return netip.Addr{}
++	}
++	return ip
++}
++
++func (b *haBroker) reverse(ip netip.Addr) (string, bool) {
++	if !brokerAddress(ip) {
++		return "", false
++	}
++	reply, ok := b.call(brokerRequest{Op: "reverse", IP: ip.String()})
++	if !ok || reply.IP != "" || !brokerHostValid(reply.Host) {
++		return "", false
++	}
++	return reply.Host, true
++}
+diff --git a/component/fakeip/ha_broker_test.go b/component/fakeip/ha_broker_test.go
+new file mode 100644
+index 0000000..7ae15ab
+--- /dev/null
++++ b/component/fakeip/ha_broker_test.go
+@@ -0,0 +1,118 @@
++package fakeip
++
++import (
++	"encoding/json"
++	"net"
++	"net/netip"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestManagedPoolUsesBrokerForForwardAndReverse(t *testing.T) {
++	dir, err := os.MkdirTemp("/tmp", "nx-fakeip-")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = os.RemoveAll(dir) })
++	path := filepath.Join(dir, "registry.sock")
++	listener, err := net.Listen("unix", path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = listener.Close() })
++	t.Setenv("NX_FAKEIP_SOCKET", path)
++
++	requests := make(chan brokerRequest, 8)
++	go func() {
++		for {
++			conn, acceptErr := listener.Accept()
++			if acceptErr != nil {
++				return
++			}
++			func() {
++				defer conn.Close()
++				_ = conn.SetDeadline(time.Now().Add(time.Second))
++				var request brokerRequest
++				if json.NewDecoder(conn).Decode(&request) != nil {
++					return
++				}
++				requests <- request
++				switch {
++				case request.Op == "allocate" && request.Host == "example.com":
++					_ = json.NewEncoder(conn).Encode(brokerReply{IP: "198.18.0.4"})
++				case request.Op == "allocate" && request.Host == "invalid.com":
++					_ = json.NewEncoder(conn).Encode(brokerReply{IP: "198.19.0.4"})
++				case request.Op == "allocate" && request.Host == "large.com":
++					_ = json.NewEncoder(conn).Encode(brokerReply{IP: strings.Repeat("x", 8192)})
++				case request.Op == "reverse" && request.IP == "198.18.0.4":
++					_ = json.NewEncoder(conn).Encode(brokerReply{Host: "example.com"})
++				default:
++					_ = json.NewEncoder(conn).Encode(brokerReply{})
++				}
++			}()
++		}
++	}()
++
++	pool, err := New(Options{IPNet: brokerPool})
++	if err != nil {
++		t.Fatal(err)
++	}
++	want := netip.MustParseAddr("198.18.0.4")
++	if got := pool.Lookup("Example.COM."); got != want {
++		t.Fatalf("managed lookup returned %v", got)
++	}
++	if got := <-requests; got.Op != "allocate" || got.Host != "example.com" || got.IP != "" {
++		t.Fatalf("unexpected broker allocation request: %+v", got)
++	}
++	if host, ok := pool.LookBack(want); !ok || host != "example.com" {
++		t.Fatal("managed reverse lookup failed")
++	}
++	if got := <-requests; got.Op != "reverse" || got.IP != want.String() || got.Host != "" {
++		t.Fatalf("unexpected broker reverse request: %+v", got)
++	}
++	if !pool.Exist(want) || pool.Exist(netip.MustParseAddr("198.18.0.8")) {
++		t.Fatal("managed existence check failed")
++	}
++	if pool.Lookup("invalid.com").IsValid() || pool.Lookup("large.com").IsValid() {
++		t.Fatal("managed pool accepted an invalid broker allocation")
++	}
++	if err := pool.FlushFakeIP(); err == nil {
++		t.Fatal("native flush should refuse a managed pool")
++	}
++	_ = listener.Close()
++	if pool.Lookup("example.com").IsValid() || pool.Exist(want) {
++		t.Fatal("managed pool unexpectedly used local state after broker failure")
++	}
++}
++
++func TestStockPoolIsUnchangedWhenBrokerUnset(t *testing.T) {
++	t.Setenv("NX_FAKEIP_SOCKET", "")
++	pool, err := New(Options{IPNet: brokerPool, Size: 32})
++	if err != nil {
++		t.Fatal(err)
++	}
++	ip := pool.Lookup("Example.COM")
++	if ip != netip.MustParseAddr("198.18.0.4") {
++		t.Fatalf("unexpected stock allocation %v", ip)
++	}
++	if host, ok := pool.LookBack(ip); !ok || host != "example.com" {
++		t.Fatal("stock reverse lookup failed")
++	}
++	if err := pool.FlushFakeIP(); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestManagedPoolRefusesUnexpectedSocketOrNetwork(t *testing.T) {
++	t.Setenv("NX_FAKEIP_SOCKET", "relative.sock")
++	if _, err := New(Options{IPNet: brokerPool}); err == nil {
++		t.Fatal("relative socket path accepted")
++	}
++	t.Setenv("NX_FAKEIP_SOCKET", "/tmp/registry.sock")
++	if _, err := New(Options{IPNet: netip.MustParsePrefix("192.0.2.0/24")}); err == nil {
++		t.Fatal("unexpected IPv4 pool accepted")
++	}
++}
+diff --git a/component/fakeip/pool.go b/component/fakeip/pool.go
+index 5392869..454e0ea 100644
+--- a/component/fakeip/pool.go
++++ b/component/fakeip/pool.go
+@@ -37,10 +37,14 @@ type Pool struct {
+ 	mux     sync.Mutex
+ 	ipnet   netip.Prefix
+ 	store   store
++	broker  *haBroker
+ }
+ 
+ // Lookup return a fake ip with host
+ func (p *Pool) Lookup(host string) netip.Addr {
++	if p.broker != nil {
++		return p.broker.lookup(host)
++	}
+ 	p.mux.Lock()
+ 	defer p.mux.Unlock()
+ 
+@@ -57,6 +61,9 @@ func (p *Pool) Lookup(host string) netip.Addr {
+ 
+ // LookBack return host with the fake ip
+ func (p *Pool) LookBack(ip netip.Addr) (string, bool) {
++	if p.broker != nil {
++		return p.broker.reverse(ip)
++	}
+ 	p.mux.Lock()
+ 	defer p.mux.Unlock()
+ 
+@@ -65,6 +72,10 @@ func (p *Pool) LookBack(ip netip.Addr) (string, bool) {
+ 
+ // Exist returns if given ip exists in fake-ip pool
+ func (p *Pool) Exist(ip netip.Addr) bool {
++	if p.broker != nil {
++		_, exists := p.broker.reverse(ip)
++		return exists
++	}
+ 	p.mux.Lock()
+ 	defer p.mux.Unlock()
+ 
+@@ -88,6 +99,9 @@ func (p *Pool) IPNet() netip.Prefix {
+ 
+ // CloneFrom clone cache from old pool
+ func (p *Pool) CloneFrom(o *Pool) {
++	if p.broker != nil || o.broker != nil {
++		return
++	}
+ 	p.mux.Lock()
+ 	defer p.mux.Unlock()
+ 
+@@ -119,6 +133,9 @@ func (p *Pool) get(host string) netip.Addr {
+ }
+ 
+ func (p *Pool) FlushFakeIP() error {
++	if p.broker != nil {
++		return errors.New("the NX Fake-IP broker owns the managed pool")
++	}
+ 	err := p.store.FlushFakeIP()
+ 	if err == nil {
+ 		p.cycle = false
+@@ -187,6 +204,14 @@ func New(options Options) (*Pool, error) {
+ 		cycle:   false,
+ 		ipnet:   options.IPNet,
+ 	}
++	broker, err := newBroker(options.IPNet)
++	if err != nil {
++		return nil, err
++	}
++	if broker != nil {
++		pool.broker = broker
++		return pool, nil
++	}
+ 	if options.Persistence {
+ 		pool.store = newCachefileStore(cachefile.Cache(), options.IPNet)
+ 	} else {
+diff --git a/dns/middleware.go b/dns/middleware.go
+index fa6cb68..fa9ca8a 100644
+--- a/dns/middleware.go
++++ b/dns/middleware.go
+@@ -163,6 +163,11 @@ func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakei
+ 					return handleMsgWithEmptyAnswer(r), nil
+ 				}
+ 				ip := fakePool.Lookup(host)
++				if !ip.IsValid() {
++					msg := r.Copy()
++					msg.SetRcode(r, D.RcodeServerFailure)
++					return msg, nil
++				}
+ 				rr = &D.A{
+ 					Hdr: D.RR_Header{Name: q.Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: dnsDefaultTTL},
+ 					A:   ip.AsSlice(),
+diff --git a/dns/nx_fakeip_test.go b/dns/nx_fakeip_test.go
+new file mode 100644
+index 0000000..e3edaf3
+--- /dev/null
++++ b/dns/nx_fakeip_test.go
+@@ -0,0 +1,36 @@
++package dns
++
++import (
++	"context"
++	"net/netip"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/metacubex/mihomo/component/fakeip"
++	icontext "github.com/metacubex/mihomo/context"
++	D "github.com/miekg/dns"
++)
++
++func TestUnavailableManagedFakeIPReturnsSERVFAIL(t *testing.T) {
++	dir, err := os.MkdirTemp("/tmp", "nx-dns-")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = os.RemoveAll(dir) })
++	t.Setenv("NX_FAKEIP_SOCKET", filepath.Join(dir, "no-listener.sock"))
++	pool, err := fakeip.New(fakeip.Options{IPNet: netip.MustParsePrefix("198.18.0.0/16")})
++	if err != nil {
++		t.Fatal(err)
++	}
++	called := false
++	next := func(*icontext.DNSContext, *D.Msg) (*D.Msg, error) {
++		called = true
++		return nil, nil
++	}
++	query := new(D.Msg).SetQuestion("example.test.", D.TypeA)
++	got, err := withFakeIP(&fakeip.Skipper{}, pool, nil, 5)(next)(icontext.NewDNSContext(context.Background()), query)
++	if err != nil || called || got == nil || got.Rcode != D.RcodeServerFailure || len(got.Answer) != 0 {
++		t.Fatalf("wanted fail-closed SERVFAIL, got response %v, error %v, forwarded %t", got, err, called)
++	}
++}
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index 86dbc14..78026a5 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -15,6 +15,7 @@ import (
+ 	"github.com/metacubex/mihomo/common/atomic"
+ 	N "github.com/metacubex/mihomo/common/net"
+ 	"github.com/metacubex/mihomo/common/utils"
++	"github.com/metacubex/mihomo/component/fakeip"
+ 	"github.com/metacubex/mihomo/component/loopback"
+ 	"github.com/metacubex/mihomo/component/nat"
+ 	"github.com/metacubex/mihomo/component/process"
+@@ -519,6 +520,10 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 	preHandleFailed := false
+ 	if err := preHandleMetadata(metadata); err != nil {
+ 		log.Debugln("[Metadata PreHandle] error: %s", err)
++		// A managed alias must never be guessed or dialed through a stale local cache.
++		if fakeip.BrokerEnabled() && metadata.DstIP.Is4() && resolver.IsFakeIP(metadata.DstIP) {
++			return
++		}
+ 		preHandleFailed = true
+ 	}
+ 

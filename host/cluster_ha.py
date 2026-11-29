@@ -1,6 +1,7 @@
 """Provision the read-only HTTPS entry and the reserve's controller."""
 
 import base64
+import grp
 import hashlib
 import io
 import ipaddress
@@ -10,16 +11,19 @@ from pathlib import Path
 import pwd
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 if __package__:
-    from . import cluster
+    from . import cluster, mihomo
 else:
     import cluster
+    import mihomo
 
 
 ROOT = Path("/var/lib/nx-network-agent")
@@ -31,6 +35,14 @@ ADMIN_CONFIG = Path("/etc") / ADMIN
 ADMIN_STATE = Path("/var/lib") / ADMIN
 ADMIN_BINARY = Path("/usr/local/sbin") / ADMIN
 VIP_CONFIG = Path("/etc/nx-network-vip")
+FAKEIP_CONFIG = mihomo.FAKEIP_MARKER.parent
+FAKEIP_DB = Path("/var/lib/nx-network-fakeip")
+FAKEIP_KERNEL = BUNDLE.with_name("mihomo-ha")
+FAKEIP_BROKER = Path("/usr/local/lib/nx-network-agent/fakeip-broker")
+FAKEIP_BACKUP = FAKEIP_CONFIG / "before"
+FAKEIP_PORT = 19445
+FAKEIP_UNIT = mihomo.FAKEIP_UNIT
+FAKEIP_GROUP = mihomo.FAKEIP_GROUP
 UNIT_DIR = Path("/etc/systemd/system")
 BACKEND_UNIT = ADMIN + ".service"
 VIP_UNIT = ADMIN + "-vip.service"
@@ -126,10 +138,12 @@ def pem(value, kind):
     return value.encode("ascii")
 
 
-def trusted_bundle(source, destination, *, replica=False):
+def trusted_bundle(source, destination, *, replica=False, fakeip=False):
     files = {"install-vip.sh", VIP_UNIT}
     if replica:
         files.update(("install-host.sh", BACKEND_UNIT))
+    if fakeip:
+        files.add(FAKEIP_UNIT)
     copies = {}
     with tarfile.open(fileobj=io.BytesIO(private_path(source, size=2 << 20)), mode="r:gz") as archive:
         for member in archive:
@@ -158,8 +172,15 @@ def trusted_bundle(source, destination, *, replica=False):
 
 
 def preflight(args, *, replica=False):
-    require(set(args) == (REPLICA_FIELDS if replica else COMMON_FIELDS | {"peer_public"}),
+    fields = REPLICA_FIELDS if replica else COMMON_FIELDS | {"peer_public"}
+    fakeip_fields = {"fakeip_token", "mihomo_digest"} if replica else {"fakeip_token"}
+    require(set(args) in (fields, fields | fakeip_fields),
             "Invalid HA installation arguments")
+    if "fakeip_token" in args:
+        require(isinstance(args["fakeip_token"], str) and HEX.fullmatch(args["fakeip_token"]),
+                "Invalid Fake-IP peer token")
+        require(not any(exists(p) for p in (FAKEIP_CONFIG, FAKEIP_DB, FAKEIP_BROKER, UNIT_DIR / FAKEIP_UNIT)),
+                "An existing Fake-IP registry must be preserved")
     cluster.validate_token(args["token"])
     require(number(args["port"]) >= 1024, "HA requires an unprivileged HTTPS port")
     local, peer = ("standby", "primary") if replica else ("primary", "standby")
@@ -181,8 +202,10 @@ def preflight(args, *, replica=False):
     return pair, prefixes[0], files
 
 
-def begin(args, *, replica, public_key="", policy=None):
+def begin(args, *, replica, public_key="", policy=None, kernel_digest=None):
     state = {"token": args["token"], "replica": replica, "public_key": public_key}
+    if kernel_digest:
+        state["fakeip_kernel"] = kernel_digest
     if policy is not None:
         before, after = policy
         state["policy_before"] = base64.b64encode(before).decode("ascii")
@@ -199,6 +222,131 @@ def configure_gateway(source, pair, network, files, port, *, replica):
             "--local-cert", str(source / local_leaf), "--peer", f"{pair.peer_address}:{port}",
             "--peer-cert", str(source / peer_leaf), "--tls-cert", str(source / "vip_cert"),
             "--tls-key", str(source / "vip_key"), "--allow-client", str(network), timeout=75)
+
+
+def fakeip_kernel(path):
+    raw = private_path(path, size=60 << 20)
+    require(raw.startswith(b"\x7fELF"), "Managed Fake-IP kernel is not an ELF executable")
+    return raw
+
+
+def configure_fakeip(source, pair, files, token, *, replica):
+    try:
+        group = grp.getgrnam(FAKEIP_GROUP)
+    except KeyError:
+        checked("groupadd", "--system", FAKEIP_GROUP)
+        group = grp.getgrnam(FAKEIP_GROUP)
+    require(group.gr_gid != 0 and not group.gr_mem, "Unexpected Fake-IP socket access group")
+    account = pwd.getpwnam(ADMIN)
+    config = json.loads(private_path(ADMIN_CONFIG / "controller.json"))
+    FAKEIP_CONFIG.mkdir(mode=0o750)
+    os.chown(FAKEIP_CONFIG, 0, account.pw_gid)
+    FAKEIP_CONFIG.chmod(0o750)
+    broker = private_path(ADMIN_BINARY, size=40 << 20)
+    write(FAKEIP_CONFIG / "broker.sha256", hashlib.sha256(broker).hexdigest().encode("ascii"), 0o600)
+    write(FAKEIP_BROKER, broker, 0o755)
+    local_cert = FAKEIP_CONFIG / "local.crt"
+    local_key = FAKEIP_CONFIG / "local.key"
+    peer_cert = FAKEIP_CONFIG / "peer.crt"
+    write(local_cert, files["standby_leaf" if replica else "primary_leaf"], 0o640, account.pw_gid)
+    write(local_key, private_path(Path(config["tls_key"])), 0o640, account.pw_gid)
+    write(peer_cert, files["primary_leaf" if replica else "standby_leaf"], 0o640, account.pw_gid)
+    settings = {
+        "socket": mihomo.FAKEIP_SOCKET, "state_dir": str(FAKEIP_DB),
+        "listen": f"{pair.address}:{FAKEIP_PORT}", "peer": f"{pair.peer_address}:{FAKEIP_PORT}",
+        "tls_cert": str(local_cert), "tls_key": str(local_key),
+        "peer_cert": str(peer_cert), "token": token, "vip": pair.vip, "slot": int(replica),
+    }
+    write(FAKEIP_CONFIG / "config.json", json.dumps(settings, indent=2).encode() + b"\n", 0o640, account.pw_gid)
+    write(UNIT_DIR / FAKEIP_UNIT, private_path(source / FAKEIP_UNIT), 0o644)
+    checked("systemctl", "daemon-reload")
+    checked("systemctl", "enable", "--now", FAKEIP_UNIT)
+    for _ in range(20):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(1)
+                client.connect(mihomo.FAKEIP_SOCKET)
+            return
+        except OSError:
+            time.sleep(0.15)
+    raise ValueError("The Fake-IP registry did not start")
+
+
+def activate_fakeip(token):
+    cluster.validate_token(token)
+    receipt = json.loads(private_path(RECEIPT))
+    require(receipt["token"] == token and "fakeip_kernel" in receipt,
+            "Fake-IP activation does not match the prepared HA installation")
+    require(not exists(FAKEIP_BACKUP) and not exists(mihomo.FAKEIP_MARKER),
+            "Managed Fake-IP activation is already present")
+    checked("systemctl", "is-active", "--quiet", FAKEIP_UNIT)
+    gateway = mihomo._gateway_state()
+    dns = gateway.get("dns") if gateway is not None else None
+    require(isinstance(dns, dict) and dns.get("mode") == "fake-ip",
+            "The current gateway does not use managed Fake-IP DNS")
+    owner_path = mihomo.STATE_DIR / "installation.json"
+    owner_raw = private_path(owner_path)
+    owner = json.loads(owner_raw)
+    subscriptions = mihomo._subscription_state()
+    mihomo._validate_managed_installation(owner)
+    mihomo._check_subscription_files(subscriptions)
+    upstream = fakeip_kernel(mihomo.MANAGED_BINARY)
+    patched = fakeip_kernel(FAKEIP_KERNEL)
+    require(hashlib.sha256(patched).hexdigest() == receipt["fakeip_kernel"],
+            "The staged Fake-IP kernel changed after verification")
+    FAKEIP_BACKUP.mkdir(mode=0o700)
+    write(FAKEIP_BACKUP / "mihomo", upstream, 0o600)
+    write(FAKEIP_BACKUP / "installation.json", owner_raw, 0o600)
+    owner["files"]["binary"] = receipt["fakeip_kernel"]
+    write(FAKEIP_BACKUP / "ready", b"ready\n", 0o600)
+    mihomo._write(mihomo.MANAGED_BINARY, patched, 0o755)
+    mihomo._write(owner_path, mihomo._json_bytes(owner))
+    require(mihomo._version(mihomo.MANAGED_BINARY) == mihomo.RELEASE,
+            "The Fake-IP kernel does not match the pinned Mihomo version")
+    write(mihomo.FAKEIP_MARKER, b"active\n", 0o600)
+    for path, data in mihomo._subscription_files(subscriptions).items():
+        mihomo._set_subscription_file(path, data)
+    mihomo._reload_subscriptions(subscriptions)
+    return {"activated": True}
+
+
+def restore_fakeip(receipt):
+    if exists(FAKEIP_BACKUP / "ready"):
+        owner_path = mihomo.STATE_DIR / "installation.json"
+        owner_raw = private_path(FAKEIP_BACKUP / "installation.json")
+        owner = json.loads(owner_raw)
+        expected = owner["files"]["binary"]
+        patched = receipt["fakeip_kernel"]
+        installed = mihomo._installed_hash(mihomo.MANAGED_BINARY)
+        require(installed in {expected, patched}, "The Mihomo executable changed during Fake-IP setup")
+        raw = fakeip_kernel(FAKEIP_BACKUP / "mihomo")
+        require(hashlib.sha256(raw).hexdigest() == expected, "The Mihomo rollback copy has changed")
+        current_owner = private_path(owner_path)
+        owner["files"]["binary"] = patched
+        require(current_owner in {owner_raw, mihomo._json_bytes(owner)},
+                "The managed Mihomo receipt changed during Fake-IP setup")
+        subscriptions = mihomo._subscription_state()
+        if exists(mihomo.FAKEIP_MARKER):
+            require(private_path(mihomo.FAKEIP_MARKER) == b"active\n", "The Fake-IP marker has changed")
+            mihomo.FAKEIP_MARKER.unlink()
+        if installed != expected:
+            mihomo._write(mihomo.MANAGED_BINARY, raw, 0o755)
+        if current_owner != owner_raw:
+            mihomo._write(owner_path, owner_raw)
+        for path, data in mihomo._subscription_files(subscriptions).items():
+            mihomo._set_subscription_file(path, data)
+        mihomo._reload_subscriptions(subscriptions)
+    remove_service(FAKEIP_UNIT)
+    if exists(FAKEIP_BROKER):
+        require(hashlib.sha256(private_path(FAKEIP_BROKER, size=40 << 20)).hexdigest().encode("ascii")
+                == private_path(FAKEIP_CONFIG / "broker.sha256"), "The installed Fake-IP broker changed")
+        FAKEIP_BROKER.unlink()
+    remove_dir(FAKEIP_CONFIG)
+    remove_dir(FAKEIP_DB)
+    if receipt["replica"] and exists(FAKEIP_KERNEL):
+        require(hashlib.sha256(fakeip_kernel(FAKEIP_KERNEL)).hexdigest() == receipt["fakeip_kernel"],
+                "The staged kernel changed during Fake-IP setup")
+        FAKEIP_KERNEL.unlink()
 
 
 def reciprocal_access(public_key, peer):
@@ -245,13 +393,21 @@ def install_primary(args, rules):
             "The existing WireGuard policy references another VIP")
     scope["cluster_vip"] = pair.vip
     updated = json.dumps(policy, indent=2).encode() + b"\n"
+    fakeip_token = args.get("fakeip_token")
+    kernel_digest = None
+    if fakeip_token:
+        require(mihomo._supports_fakeip_ha(), "Managed Fake-IP migration requires the prepared standalone pool")
+        kernel_digest = hashlib.sha256(fakeip_kernel(FAKEIP_KERNEL)).hexdigest()
     with tempfile.TemporaryDirectory(prefix="nx-ha-primary-") as raw:
         source = Path(raw)
-        trusted_bundle(BUNDLE, source)
-        begin(args, replica=False, public_key=public_key, policy=(previous, updated))
+        trusted_bundle(BUNDLE, source, fakeip=bool(fakeip_token))
+        begin(args, replica=False, public_key=public_key, policy=(previous, updated),
+              kernel_digest=kernel_digest)
         reciprocal_access(public_key, pair.peer_address)
         cluster.write_file(HOST_POLICY, updated, exclusive=False)
         configure_gateway(source, pair, network, files, args["port"], replica=False)
+        if fakeip_token:
+            configure_fakeip(source, pair, files, fakeip_token, replica=False)
     return {"installed": True}
 
 
@@ -277,10 +433,26 @@ def install_replica(source):
     binary = private_path(source / "nx-network-admin", size=40 << 20)
     require(isinstance(args["binary_digest"], str) and HEX.fullmatch(args["binary_digest"])
             and hashlib.sha256(binary).hexdigest() == args["binary_digest"], "Replica executable checksum mismatch")
+    fakeip_token = args.get("fakeip_token")
+    kernel = None
+    if fakeip_token:
+        require(mihomo._supports_fakeip_ha() and not exists(FAKEIP_KERNEL),
+                "The standby is not prepared for managed Fake-IP migration")
+        kernel = fakeip_kernel(source / "mihomo-ha")
+        require(isinstance(args["mihomo_digest"], str) and HEX.fullmatch(args["mihomo_digest"])
+                and hashlib.sha256(kernel).hexdigest() == args["mihomo_digest"],
+                "Replica Fake-IP kernel checksum mismatch")
     with tempfile.TemporaryDirectory(prefix="nx-ha-replica-") as raw:
         package = Path(raw)
-        trusted_bundle(source / "bundle.tar.gz", package, replica=True)
-        begin(args, replica=True)
+        trusted_bundle(source / "bundle.tar.gz", package, replica=True, fakeip=bool(fakeip_token))
+        begin(args, replica=True, kernel_digest=args.get("mihomo_digest"))
+        if kernel is not None:
+            FAKEIP_KERNEL.parent.mkdir(mode=0o755, exist_ok=True)
+            parent = FAKEIP_KERNEL.parent.lstat()
+            require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == 0 and not parent.st_mode & 0o022,
+                    "Unsafe standby kernel package directory")
+            FAKEIP_KERNEL.parent.chmod(0o755)
+            write(FAKEIP_KERNEL, kernel, 0o644)
         checked("/bin/sh", str(package / "install-host.sh"), "--mode", "local", timeout=75)
         account = pwd.getpwnam(ADMIN)
         require(account.pw_uid != 0 and account.pw_dir == str(ADMIN_STATE), "Unexpected replica service identity")
@@ -316,6 +488,8 @@ def install_replica(source):
         checked("systemctl", "daemon-reload")
         checked("systemctl", "enable", "--now", BACKEND_UNIT)
         configure_gateway(package, pair, network, files, args["port"], replica=True)
+        if fakeip_token:
+            configure_fakeip(package, pair, files, fakeip_token, replica=True)
 
 
 def verify_primary_peer():
@@ -359,6 +533,8 @@ def rollback(token):
         return {"rolled_back": True}
     state = json.loads(private_path(RECEIPT))
     require(state.get("token") == token, "HA installation receipt does not match")
+    if "fakeip_kernel" in state:
+        restore_fakeip(state)
     remove_service(VIP_UNIT)
     remove_dir(VIP_CONFIG)
     if state["replica"]:
@@ -389,6 +565,9 @@ def handle(op, args, rules, *, local):
         return rollback(args["token"])
     if op == "cluster.ha.install" and local:
         return install_primary(args, rules)
+    if op == "cluster.ha.activate":
+        require(set(args) == {"token"}, "Invalid Fake-IP activation arguments")
+        return activate_fakeip(args["token"])
     raise ValueError("HA configuration is available on the local primary only")
 
 

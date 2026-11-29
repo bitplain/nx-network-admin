@@ -4,8 +4,16 @@ base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 cd "$base"
 output=${RELEASE_OUTPUT_DIR:-dist}
 signing_key=${RELEASE_SIGNING_KEY:-}
+core_dir=${MIHOMO_HA_DIR:-}
 if [ -n "$signing_key" ]; then
     signing_key=$(CDPATH='' cd -- "$(dirname -- "$signing_key")" && pwd)/$(basename -- "$signing_key")
+fi
+if [ -n "$core_dir" ]; then
+    core_dir=$(CDPATH='' cd -- "$core_dir" && pwd)
+    if [ -z "$signing_key" ]; then
+        printf '%s\n' "The bundled Mihomo build requires a signing key." >&2
+        exit 1
+    fi
 fi
 mkdir -p "$output"
 stage=$(mktemp -d "$output/build.XXXXXXXX")
@@ -25,6 +33,9 @@ esac
 release="$stage/release"
 mkdir "$release"
 cp install.sh nx-addon.json "$release/"
+if [ -n "$core_dir" ] && [ -f "$core_dir/mihomo-ha-source.tar.gz" ]; then
+    cp "$core_dir/mihomo-ha-source.tar.gz" "$release/"
+fi
 for arch in amd64 arm64; do
     name="nx-network-admin-linux-$arch"
     package="$stage/$name"
@@ -34,11 +45,18 @@ for arch in amd64 arm64; do
         nx-network-admin-vip.service install.sh install-host.sh install-observer.sh install-vip.sh \
         README.md LICENSE THIRD_PARTY_NOTICES.txt "$package/"
     cp host/*.py "$package/host/"
+    if [ -n "$core_dir" ]; then
+        install -m 0755 "$core_dir/mihomo-linux-$arch" "$package/mihomo-ha"
+        cp nx-network-fakeip.service "$package/"
+    fi
     (
         cd "$package"
         checksum nx-network-admin nx-addon.json nx-network-admin.service nx-network-observer.service observer.example.json \
             nx-network-admin-vip.service install.sh install-host.sh install-observer.sh install-vip.sh \
             README.md LICENSE THIRD_PARTY_NOTICES.txt host/*.py >SHA256SUMS
+        if [ -f mihomo-ha ]; then
+            checksum mihomo-ha nx-network-fakeip.service >>SHA256SUMS
+        fi
     )
     if [ -n "$signing_key" ]; then
         "${GO:-go}" run github.com/nx-panel/addon-kit/cmd/nx-addon sign-sums -key "$signing_key" \
@@ -49,6 +67,9 @@ done
 (
     cd "$release"
     checksum install.sh nx-addon.json nx-network-admin-linux-amd64.tar.gz nx-network-admin-linux-arm64.tar.gz >SHA256SUMS
+    if [ -f mihomo-ha-source.tar.gz ]; then
+        checksum mihomo-ha-source.tar.gz >>SHA256SUMS
+    fi
 )
 if [ -n "$signing_key" ]; then
     "${GO:-go}" run github.com/nx-panel/addon-kit/cmd/nx-addon sign-sums -key "$signing_key" \

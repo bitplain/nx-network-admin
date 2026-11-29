@@ -1,0 +1,26 @@
+[Unit]
+Description=NX Network Admin HA Fake-IP registry
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nx-network-admin
+Group=nx-network-fakeip
+SupplementaryGroups=nx-network-admin
+ExecStartPre=/usr/local/lib/nx-network-agent/fakeip-broker fakeip-broker --check --config /etc/nx-network-fakeip/config.json
+ExecStart=/usr/local/lib/nx-network-agent/fakeip-broker fakeip-broker --config /etc/nx-network-fakeip/config.json
+Restart=on-failure
+RestartSec=1s
+RuntimeDirectory=nx-network-fakeip
+RuntimeDirectoryMode=0750
+StateDirectory=nx-network-fakeip
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

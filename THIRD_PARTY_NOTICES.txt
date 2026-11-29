@@ -1,5 +1,10 @@
 Third-party license and patent notices for NX Network Admin binaries.
 
+The optional mihomo-ha executable is a modified build of Mihomo v1.19.34,
+licensed under GPL version 3. Its corresponding source, license notices,
+dependencies and build instructions are in mihomo-ha-source.tar.gz. The
+source archive is distributed alongside the signed release packages.
+
 ========================================================================
 Go standard library (Go 1.27.4)
 ========================================================================

@@ -21,8 +21,8 @@ else:
     import cluster_ha
 
 
-MAX_PACKAGE = 16 << 20
-MAX_UNPACKED = 60 << 20
+MAX_PACKAGE = 40 << 20
+MAX_UNPACKED = 140 << 20
 MAX_ENTRIES = 128
 RELEASE_PUBLIC_KEY = "2S0WuOACzVsUWKmFKZZ3TMmTNxFFMyFcxnXpI0kw7Z4="
 CHECKSUM_PREFIX = b"nx-addon SHA256SUMS v1\n"
@@ -41,6 +41,8 @@ LIMITS = {
     "nx-network-admin.service": 16 << 10,
     "nx-network-admin-vip.service": 16 << 10,
     "nx-network-observer.service": 16 << 10,
+    "nx-network-fakeip.service": 16 << 10,
+    "mihomo-ha": 60 << 20,
     "observer.example.json": 64 << 10,
     "README.md": 128 << 10,
     "LICENSE": 64 << 10,

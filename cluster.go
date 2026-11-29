@@ -351,6 +351,14 @@ func (c *controller) previewCluster(ctx context.Context, input clusterInput) (cl
 			return clusterPreview{}, errors.New("Для маршрута WireGuard через Mihomo включите перенос профиля Mihomo")
 		}
 	}
+	if gateway.DNSMode == "fake-ip" {
+		if !input.AdminVIP {
+			return clusterPreview{}, errors.New("Для совместного Fake-IP включите единый HTTPS-вход кластера")
+		}
+		if _, err := clusterFakeIPPackage(); err != nil {
+			return clusterPreview{}, err
+		}
+	}
 	if input.AdminVIP {
 		if err := c.clusterAdminPreflight(ctx, input, signer); err != nil {
 			return clusterPreview{}, err
@@ -375,7 +383,7 @@ func (c *controller) previewCluster(ctx context.Context, input clusterInput) (cl
 		if gateway.Enabled {
 			view.Steps = append(view.Steps, "Настроить на резерве маршрут WireGuard через Mihomo")
 			if gateway.DNSMode == "fake-ip" {
-				view.Steps = append(view.Steps, "Включить DNS в режиме Fake-IP на резерве")
+				view.Steps = append(view.Steps, "Включить совместную выдачу Fake-IP на обеих машинах")
 				if gateway.LANDNS {
 					view.Steps = append(view.Steps, "Подключить LAN-резолвер по реальному адресу резервного узла")
 				}
