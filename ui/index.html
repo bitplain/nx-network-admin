@@ -19,6 +19,7 @@
       <nav class="nav" aria-label="Управление сетью">
         <a href="#wireguard" class="nav-item" data-section="wireguard" aria-current="page"><span class="nav-icon icon-tunnel" aria-hidden="true"></span>WireGuard</a>
         <a href="#mihomo" class="nav-item" data-section="mihomo"><span class="nav-icon icon-rules" aria-hidden="true"></span>Mihomo</a>
+        <a href="#vpn-exits" class="nav-item" data-section="vpn-exits"><span class="nav-icon icon-exits" aria-hidden="true"></span>VPN-выходы</a>
         <a href="#cluster" class="nav-item" data-section="cluster"><span class="nav-icon icon-cluster" aria-hidden="true"></span>Кластер</a>
         <a href="#monitoring" class="nav-item" data-section="monitoring"><span class="nav-icon icon-monitor" aria-hidden="true"></span>Мониторинг</a>
         <a href="#jobs" class="nav-item" data-section="jobs"><span class="nav-icon icon-journal" aria-hidden="true"></span>Журнал</a>
@@ -61,7 +62,7 @@
           <header class="section-header">
             <div>
               <h1 id="title-mihomo">Mihomo</h1>
-              <p>Списки правил, VPN-подписки и проверка маршрута.</p>
+              <p>Списки правил и проверка маршрута.</p>
             </div>
             <div class="actions">
               <button class="button quiet" type="button" id="open-probe" disabled hidden>Проверить домен</button>
@@ -71,6 +72,16 @@
             </div>
           </header>
           <div id="mihomo-hosts" class="mihomo-hosts"></div>
+        </section>
+        <section id="view-vpn-exits" aria-labelledby="title-vpn-exits" hidden>
+          <header class="section-header">
+            <div>
+              <h1 id="title-vpn-exits">VPN-выходы</h1>
+              <p>Активные выходы, порядок резервирования и подписки Mihomo.</p>
+            </div>
+            <div id="vpn-exit-actions" class="actions"></div>
+          </header>
+          <div id="vpn-exit-hosts" class="mihomo-hosts"></div>
         </section>
         <section id="view-cluster" aria-labelledby="title-cluster" hidden>
           <header class="section-header">

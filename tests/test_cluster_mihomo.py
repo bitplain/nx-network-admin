@@ -32,6 +32,16 @@ class ClusterMihomoTests(unittest.TestCase):
         self.assertEqual(state["subscriptions"]["fixture"]["url"], expected["subscriptions"]["fixture"]["url"])
         self.assertEqual(payloads, {mihomo._digest(b"proxies: []\n"): b"proxies: []\n"})
 
+    def test_profile_preserves_failover_priority_across_cluster_transfer(self):
+        expected = self.profile()
+        expected["subscriptions"]["backup"] = expected["subscriptions"]["fixture"].copy()
+        expected["failover_order"] = ["fixture", "backup"]
+        _, state, _ = transfer.decode_profile(transfer.encoded_profile(expected))
+        self.assertEqual(state["failover_order"], ["fixture", "backup"])
+        expected["failover_order"] = ["fixture", "fixture"]
+        with self.assertRaisesRegex(ValueError, "failover order"):
+            transfer.decode_profile(transfer.encoded_profile(expected))
+
     def test_public_revision_exposes_no_payloads_or_urls(self):
         with patch.object(transfer, "read_profile", return_value=self.profile()):
             info = transfer.inspect_source()

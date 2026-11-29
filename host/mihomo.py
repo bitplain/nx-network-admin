@@ -50,6 +50,11 @@ GATEWAY_DNS_PROBE = "nx-network-admin-ready.invalid"
 GATEWAY_STATE = "wireguard-gateway.json"
 SUBSCRIPTION_GROUP = "NX-VPN"
 SUBSCRIPTION_FALLBACK = "PROXY"
+SUBSCRIPTION_CHAIN = "NX-VPN-SUBSCRIPTIONS"
+SUBSCRIPTION_CHECK = {
+    "url": "https://www.gstatic.com/generate_204", "expected-status": 204,
+    "interval": 30, "timeout": 3000, "lazy": False,
+}
 SUBSCRIPTION_LIMIT = 3
 SUBSCRIPTION_BYTES = 256 * 1024
 SUBSCRIPTION_TIMEOUT = 15
@@ -308,7 +313,7 @@ def _controller_request(controller, method, path, body=None):
             headers["Content-Type"] = "application/json"
         connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
-        if method == "PUT":
+        if method in {"PUT", "DELETE"}:
             _require(response.status == 204, "Mihomo controller update failed")
             return None
         _require(response.status == 200, "Mihomo controller request failed")
@@ -627,6 +632,10 @@ def _inventory(host):
               "subscriptions_managed": host.supports_subscriptions(),
               "subscription_groups": list(host.subscription_groups),
               "subscriptions": subscriptions, "route": host.subscription_state["route"],
+              "subscription_automatic_supported": bool(host.supports_subscriptions()
+                                                       and (host.managed or host.subscription_select_group)),
+              "subscription_automatic": "failover_order" in host.subscription_state,
+              "exit_groups": _exit_groups(host) if exists and host.controller else [],
               "provider_creation_enabled": can_create,
               "provider_create_groups": _provider_create_groups(config) if can_create else [],
               "provider_create_fake_ip": can_create and _provider_fake_ip_supported(config)}
@@ -634,6 +643,72 @@ def _inventory(host):
         ready, selection = _dedicated_subscription_status(host)
         result.update({"subscription_dedicated_group": host.subscription_select_group,
                        "subscription_dedicated_ready": ready, "subscription_dedicated_selection": selection})
+    return result
+
+
+def _exit_groups(host):
+    try:
+        proxies = _object(_controller_request(host.controller, "GET", "/proxies").get("proxies"))
+        entries = host.subscription_state["subscriptions"]
+        providers = (_object(_controller_request(host.controller, "GET", "/providers/proxies").get("providers"))
+                     if entries else {})
+    except ValueError:
+        return []
+    safe_labels, subscribed = {}, {}
+    for name in entries:
+        provider = providers.get(SUBSCRIPTION_PROVIDER_PREFIX + name) or {}
+        for index, row in enumerate(provider.get("proxies") or [], 1):
+            if isinstance(row, dict) and row.get("type") in SUBSCRIPTION_TYPES and isinstance(row.get("name"), str):
+                key = row["name"]
+                safe_labels[key] = f"{name} · {row['type']} {index}"
+                subscribed[key] = row
+
+    def label(name, index):
+        if name in safe_labels:
+            return safe_labels[name]
+        if name.startswith("[NX ") or any(name.startswith(f"[{sub}] ") for sub in entries):
+            return f"VPN {index + 1}"
+        if len(name) <= 128 and name.isprintable() and not re.search(r"[/?#@=&:]", name):
+            return name
+        return f"VPN {index + 1}"
+
+    def group_members(group):
+        return [name for name in (group.get("all") or []) if isinstance(name, str)]
+
+    result, listed = [], set()
+    for name in dict.fromkeys([SUBSCRIPTION_FALLBACK, SUBSCRIPTION_GROUP, *host.subscription_groups]):
+        group = proxies.get(name) or {}
+        if group.get("type") not in {"Fallback", "Selector", "URLTest", "LoadBalance"}:
+            continue
+        ordered, active = group_members(group), group.get("now")
+        test_url = group.get("testUrl")
+        if name == SUBSCRIPTION_GROUP and SUBSCRIPTION_CHAIN in ordered and "failover_order" in host.subscription_state:
+            chain = proxies.get(SUBSCRIPTION_CHAIN) or {}
+            ordered = [*group_members(chain), *[item for item in ordered if item != SUBSCRIPTION_CHAIN]]
+            if active == SUBSCRIPTION_CHAIN:
+                active = chain.get("now")
+        members = []
+        active_label = ""
+        for index, item in enumerate(ordered):
+            member = proxies.get(item) or subscribed.get(item) or {}
+            health = (member.get("extra") or {}).get(test_url) or {}
+            alive = health.get("alive") if health.get("history") else None
+            public = label(item, index)
+            members.append({"name": public, "alive": alive if type(alive) is bool else None})
+            if item == active:
+                active_label = public
+        listed.update(ordered)
+        result.append({"name": name, "type": group["type"], "active": active_label, "members": members})
+    standalone = []
+    for name, proxy in sorted(proxies.items()):
+        if (not isinstance(proxy, dict) or proxy.get("type") not in SUBSCRIPTION_TYPES
+                or name in listed or name in safe_labels or name.startswith("[NX ")
+                or any(name.startswith(f"[{sub}] ") for sub in entries)):
+            continue
+        alive = proxy.get("alive") if proxy.get("history") else None
+        standalone.append({"name": label(name, len(standalone)), "alive": alive if type(alive) is bool else None})
+    if standalone:
+        result.append({"name": "standalone", "type": "Standalone", "active": "", "members": standalone})
     return result
 
 
@@ -843,9 +918,9 @@ def _provider_create_groups(config):
     groups = config.get("proxy-groups")
     groups = groups if isinstance(groups, list) else []
     available = ["DIRECT"]
-    for name, kind in (("PROXY", "fallback"), (SUBSCRIPTION_GROUP, "select")):
+    for name, kinds in (("PROXY", {"fallback"}), (SUBSCRIPTION_GROUP, {"select", "fallback"})):
         matches = [group for group in groups if isinstance(group, dict) and group.get("name") == name]
-        if len(matches) == 1 and matches[0].get("type") == kind:
+        if len(matches) == 1 and matches[0].get("type") in kinds:
             available.append(name)
     return available
 
@@ -935,7 +1010,8 @@ def _provider_create_config(raw, name, group, path, fake_ip):
 def _provider_runtime(host, group, config):
     proxies = _object(_controller_request(host.controller, "GET", "/proxies").get("proxies"))
     target = _object(proxies.get(group))
-    _require(target.get("type") == {"DIRECT": "Direct", "PROXY": "Fallback", SUBSCRIPTION_GROUP: "Selector"}[group],
+    kinds = {"DIRECT": {"Direct"}, "PROXY": {"Fallback"}, SUBSCRIPTION_GROUP: {"Selector", "Fallback"}}
+    _require(target.get("type") in kinds[group],
              "Running Mihomo has no matching target for the new rule provider")
     fallback = None
     if "PROXY" in _provider_create_groups(config):
@@ -1237,19 +1313,53 @@ def _subscription_state():
         state = _object(json.loads(_read(STATE_DIR / "subscriptions.json", private=True)[0]))
     except FileNotFoundError:
         return _empty_subscriptions()
-    _require({"route", "subscriptions"} <= set(state) <= {"route", "subscriptions", "dedicated_group"}
+    _require({"route", "subscriptions"} <= set(state) <= {"route", "subscriptions", "dedicated_group", "failover_order"}
              and state["route"] in ("direct", "vpn")
              and ("dedicated_group" not in state or state["dedicated_group"] == SUBSCRIPTION_GROUP),
              "Invalid Mihomo subscription state")
     entries = _object(state["subscriptions"])
     _require(len(entries) <= SUBSCRIPTION_LIMIT and (entries or state["route"] == "direct"),
              "Invalid Mihomo subscription state")
+    _validate_failover_order(state)
     for name, entry in entries.items():
         _require(NAME_PATTERN.fullmatch(name) and isinstance(entry, dict) and set(entry) == {"url", "digest"}
                  and isinstance(entry["digest"], str) and DIGEST_PATTERN.fullmatch(entry["digest"]),
                  "Invalid Mihomo subscription state")
         _subscription_url(entry["url"])
     return state
+
+
+def _validate_failover_order(state):
+    if "failover_order" in state:
+        order = state["failover_order"]
+        _require(isinstance(order, list) and all(isinstance(name, str) for name in order)
+                 and len(order) == len(state["subscriptions"]) and set(order) == set(state["subscriptions"]),
+                 "Invalid Mihomo subscription failover order")
+
+
+def _dedicated_groups(state):
+    if not state.get("dedicated_group"):
+        return {}
+    members = [SUBSCRIPTION_FALLBACK]
+    if "failover_order" not in state:
+        selector = {"name": SUBSCRIPTION_GROUP, "type": "select", "proxies": members}
+        if state["route"] == "vpn":
+            selector["use"] = [SUBSCRIPTION_PROVIDER_PREFIX + name for name in sorted(state["subscriptions"])]
+        return {SUBSCRIPTION_GROUP: selector}
+    inner = _subscription_failover_group(SUBSCRIPTION_CHAIN, state["failover_order"])
+    if state["route"] == "vpn":
+        members.insert(0, SUBSCRIPTION_CHAIN)
+    outer = {"name": SUBSCRIPTION_GROUP, "type": "fallback", **SUBSCRIPTION_CHECK, "proxies": members}
+    return {SUBSCRIPTION_GROUP: outer, SUBSCRIPTION_CHAIN: inner}
+
+
+def _subscription_failover_group(name, order):
+    group = {"name": name, "type": "fallback", "empty-fallback": "REJECT", **SUBSCRIPTION_CHECK}
+    if order:
+        group["use"] = [SUBSCRIPTION_PROVIDER_PREFIX + item for item in order]
+    else:
+        group["proxies"] = ["REJECT"]
+    return group
 
 
 def _subscription_group(state):
@@ -1351,10 +1461,13 @@ def _subscription_config(state, credential_directory, *, gateway_enabled=None, g
         }
         for name in names
     }
-    config["proxy-groups"] = [{
-        "name": SUBSCRIPTION_GROUP, "type": "select", "empty-fallback": "REJECT",
-        "use": [f"nx-sub-{name}" for name in names],
-    }]
+    if "failover_order" in state:
+        config["proxy-groups"] = [_subscription_failover_group(SUBSCRIPTION_GROUP, state["failover_order"])]
+    else:
+        config["proxy-groups"] = [{
+            "name": SUBSCRIPTION_GROUP, "type": "select", "empty-fallback": "REJECT",
+            "use": [f"nx-sub-{name}" for name in names],
+        }]
     return _json_bytes(config)
 
 
@@ -1466,13 +1579,15 @@ def _adopted_layout(host, raw, before, after):
     groups = document.get("proxy-groups")
     _require(isinstance(groups, list), "Existing Mihomo has no approved selector groups")
     dedicated = host.subscription_select_group
-    had_dedicated = bool(before.get("dedicated_group"))
-    has_dedicated = bool(after.get("dedicated_group"))
+    owned_groups = _dedicated_groups(before)
+    updated_groups = _dedicated_groups(after)
+    reserved = {SUBSCRIPTION_GROUP, SUBSCRIPTION_CHAIN}
+    replacements = {}
     if dedicated:
         proxies = document.get("proxies") or []
         _require(isinstance(proxies, list) and all(isinstance(item, dict) for item in proxies),
                  "Invalid Mihomo proxy configuration")
-        _require(dedicated not in providers and all(item.get("name") != dedicated for item in proxies),
+        _require(not reserved.intersection(providers) and all(item.get("name") not in reserved for item in proxies),
                  "The dedicated NX-VPN group name collides with an existing proxy")
     changes = {}
     seen = set()
@@ -1491,29 +1606,30 @@ def _adopted_layout(host, raw, before, after):
         _require(isinstance(current, list) and all(isinstance(value, str) for value in current),
                  "Invalid Mihomo provider references")
         attached = sorted(value for value in current if value.startswith(SUBSCRIPTION_PROVIDER_PREFIX))
+        if dedicated and name in reserved:
+            _require(name in owned_groups, "The dedicated NX-VPN group already exists outside the addon")
+            if name == SUBSCRIPTION_GROUP and "failover_order" not in before:
+                # Older releases could explicitly render an empty use list.
+                item = {key: sorted(value) if key == "use" else value
+                        for key, value in item.items() if key != "use" or value}
+            _require(item == owned_groups[name], "The dedicated NX-VPN group has been changed outside the addon")
+            _require(name in updated_groups, "The dedicated NX-VPN group cannot be removed by subscription edits")
+            if updated_groups[name] != item:
+                replacements[name] = updated_groups[name]
+            continue
         approved = name in host.subscription_groups
-        if dedicated and name == dedicated:
-            _require(had_dedicated, "The dedicated NX-VPN group already exists outside the addon")
-            _require(set(item) <= {"name", "type", "proxies", "use"}
-                     and item.get("proxies") == [SUBSCRIPTION_FALLBACK] and sorted(current) == previous,
-                     "The dedicated NX-VPN group has been changed outside the addon")
         _require(attached == (previous if approved else []), "Mihomo subscription group membership has changed")
         if approved:
             _require(item.get("type") == "select", "Only approved existing Mihomo selectors support subscriptions")
             if attached != desired:
                 changes[name] = [value for value in current if not value.startswith(SUBSCRIPTION_PROVIDER_PREFIX)] + desired
-    addition = None
     if dedicated:
         _require(fallback, "Dedicated NX-VPN requires an existing PROXY fallback group")
-        if had_dedicated:
-            _require(dedicated in seen and has_dedicated, "The dedicated NX-VPN group is missing")
-        elif has_dedicated:
-            addition = {"name": dedicated, "type": "select", "proxies": [SUBSCRIPTION_FALLBACK]}
-            if desired:
-                addition["use"] = desired
+        _require(owned_groups.keys() <= seen, "The dedicated NX-VPN group is missing")
     else:
         _require(set(host.subscription_groups) <= seen, "A Mihomo subscription selector does not exist")
-    return document, providers, updated, changes, addition
+    additions = [group for name, group in updated_groups.items() if name not in seen]
+    return document, providers, updated, changes, replacements, additions
 
 
 def _yaml_entry(node, key):
@@ -1523,8 +1639,8 @@ def _yaml_entry(node, key):
 
 
 def _adopted_candidate(host, raw, before, after):
-    document, providers, updated, changes, addition = _adopted_layout(host, raw, before, after)
-    if providers == updated and not changes and not addition:
+    document, providers, updated, changes, replacements, additions = _adopted_layout(host, raw, before, after)
+    if providers == updated and not changes and not replacements and not additions:
         return raw
     # Keep untouched YAML bytes and ordering. This also preserves operator comments outside edited fields.
     source = raw.decode("utf-8")
@@ -1568,7 +1684,12 @@ def _adopted_candidate(host, raw, before, after):
     groups = _yaml_entry(root, "proxy-groups")
     _require(isinstance(groups, yaml.SequenceNode) and len(groups.value) == len(document["proxy-groups"]),
              "Invalid Mihomo group structure")
-    for node, group in zip(groups.value, document["proxy-groups"]):
+    for index, (node, group) in enumerate(zip(groups.value, document["proxy-groups"])):
+        if group["name"] in replacements:
+            updated_group = replacements[group["name"]]
+            replace(node, updated_group)
+            document["proxy-groups"][index] = updated_group
+            continue
         if group["name"] not in changes:
             continue
         _require(isinstance(node, yaml.MappingNode), "Invalid Mihomo selector structure")
@@ -1580,20 +1701,21 @@ def _adopted_candidate(host, raw, before, after):
                 insert(node, "use", group["use"])
             else:
                 replace(entry, group["use"])
-    if addition:
-        encoded = json.dumps(addition, ensure_ascii=False)
+    if additions:
+        encoded = [json.dumps(addition, ensure_ascii=False) for addition in additions]
         after_last = end_index(groups.value[-1])
         if groups.flow_style:
-            edits.append((after_last, after_last, ", " + encoded))
+            edits.append((after_last, after_last, ", " + ", ".join(encoded)))
         else:
-            line = " " * groups.start_mark.column + "- " + encoded + "\n"
+            prefix = " " * groups.start_mark.column + "- "
+            line = "".join(prefix + item + "\n" for item in encoded)
             if source[after_last - 1] == "\n":
                 edits.append((after_last, after_last, line))
             else:
                 newline = source.find("\n", after_last)
                 at = newline + 1 if newline != -1 else len(source)
                 edits.append((at, at, line if newline != -1 else "\n" + line))
-        document["proxy-groups"].append(addition)
+        document["proxy-groups"].extend(additions)
     for start, end, value in sorted(edits, reverse=True):
         if end > start and source[end - 1] == "\n":
             value += "\n"
@@ -1610,15 +1732,22 @@ def _adopted_selections(host, state=None):
         _require(isinstance(fallback, dict) and fallback.get("type") == "Fallback",
                  "Running Mihomo must use PROXY as a fallback group")
         if state is not None:
-            dedicated = proxies.get(host.subscription_select_group)
-            if state.get("dedicated_group"):
-                _require(isinstance(dedicated, dict) and dedicated.get("type") == "Selector"
-                         and isinstance(dedicated.get("all"), list)
-                         and isinstance(dedicated.get("now"), str)
-                         and SUBSCRIPTION_FALLBACK in dedicated["all"] and dedicated["now"] in dedicated["all"],
-                         "Mihomo did not load the dedicated NX-VPN selector")
-            else:
-                _require(dedicated is None, "The dedicated NX-VPN group already exists in running Mihomo")
+            expected = _dedicated_groups(state)
+            for name in (SUBSCRIPTION_GROUP, SUBSCRIPTION_CHAIN):
+                group = proxies.get(name)
+                spec = expected.get(name)
+                if spec is None:
+                    _require(group is None, "The dedicated NX-VPN group already exists in running Mihomo")
+                    continue
+                kind = "Fallback" if spec["type"] == "fallback" else "Selector"
+                _require(isinstance(group, dict) and group.get("type") == kind
+                         and isinstance(group.get("all"), list) and group.get("now") in group["all"],
+                         "Mihomo did not load the expected NX-VPN group")
+                if kind == "Fallback":
+                    _require(not group.get("fixed") and ("proxies" not in spec or group["all"] == spec["proxies"]),
+                             "Mihomo did not load the automatic NX-VPN priority order")
+                else:
+                    _require(SUBSCRIPTION_FALLBACK in group["all"], "Mihomo NX-VPN has no PROXY fallback")
     return {name: proxy["now"] for name, proxy in proxies.items()
             if isinstance(proxy, dict) and proxy.get("type") == "Selector"
             and isinstance(proxy.get("now"), str) and proxy["now"]}
@@ -1640,7 +1769,7 @@ def _dedicated_subscription_status(host):
         return False, ""
     try:
         _adopted_layout(host, _read(host.config)[0], state, state)
-        selected = _adopted_selections(host, state)[host.subscription_select_group]
+        selected = _adopted_selections(host, state).get(host.subscription_select_group, "")
     except (KeyError, OSError, ValueError):
         return False, ""
     if selected == SUBSCRIPTION_FALLBACK:
@@ -1711,13 +1840,29 @@ def _subscription_replica_fingerprint(host, state):
     return _digest(_json_bytes(value))
 
 
+def _expected_adopted_selections(state, selections):
+    if state.get("dedicated_group") and "failover_order" not in state:
+        return {SUBSCRIPTION_GROUP: SUBSCRIPTION_FALLBACK, **selections}
+    return {name: selection for name, selection in selections.items() if name != SUBSCRIPTION_GROUP}
+
+
+def _clear_automatic_selection(controller, proxies, names):
+    for name in names:
+        group = _object(proxies.get(name))
+        _require(group.get("type") == "Fallback", "Mihomo did not load automatic fallback")
+        if group.get("fixed"):
+            path = "/proxies/" + urllib.parse.quote(name, safe="")
+            _controller_request(controller, "DELETE", path)
+
+
 def _adopted_reload(host, expected, selections):
     _adopted_live_config(host)
     _controller_request(host.controller, "PUT", "/configs?force=false", b"{}")
-    dedicated = expected.get("dedicated_group")
-    if dedicated and dedicated not in selections:
-        selections = {**selections, dedicated: SUBSCRIPTION_FALLBACK}
+    if host.subscription_select_group:
+        selections = _expected_adopted_selections(expected, selections)
     current = _object(_controller_request(host.controller, "GET", "/proxies").get("proxies"))
+    if "failover_order" in expected:
+        _clear_automatic_selection(host.controller, current, _dedicated_groups(expected))
     for name, selection in selections.items():
         group = _object(current.get(name))
         if group.get("now") != selection:
@@ -1752,7 +1897,7 @@ def _plan_subscription(host, args):
                         "selections": _adopted_selections(host, state)}
     entries = state["subscriptions"]
     action, name = args["action"], args.get("name", "")
-    _require(isinstance(action, str) and action in {"upsert", "delete", "route", "refresh", "select", "fallback"},
+    _require(isinstance(action, str) and action in {"upsert", "delete", "route", "refresh", "select", "fallback", "automatic"},
              "Invalid Mihomo subscription action")
     if action in {"select", "fallback"}:
         expected = {"action", "group"} if action == "fallback" else {"action", "name", "group", "exit"}
@@ -1767,16 +1912,29 @@ def _plan_subscription(host, args):
         return {"revision": revision, "summary": summary,
                 "state_fingerprint": _digest(_json_bytes([_subscription_replica_fingerprint(host, state),
                                                          selector["group"], selector["after"]]))}
-    required = {"action"} | ({"route"} if action == "route" else {"name"})
+    required = {"action"}
+    if action == "route":
+        required.add("route")
+    elif action != "automatic":
+        required.add("name")
     if action == "upsert":
         required.add("url")
     supplied = set(args) - {"revision"}
     optional = {"route"} if action in {"upsert", "delete"} else set()
+    if action == "upsert":
+        optional.add("automatic")
     _require(required <= supplied <= required | optional, "Invalid Mihomo subscription arguments")
-    if action != "route":
+    _require(type(args.get("automatic", False)) is bool, "Invalid automatic failover setting")
+    request_auto = args.get("automatic", False) or action == "automatic"
+    _require(not request_auto or host.managed or host.subscription_select_group,
+             "Automatic failover requires an addon-managed NX-VPN group")
+    if action == "automatic":
+        _require(entries, "Add a VPN subscription before enabling failover")
+    if action not in {"route", "automatic"}:
         _require(isinstance(name, str) and NAME_PATTERN.fullmatch(name), "Invalid Mihomo subscription name")
     if action == "upsert":
         _subscription_url(args["url"])
+        _require(not request_auto or name not in entries, "A VPN exit with this name already exists")
         _require(name in entries or len(entries) < SUBSCRIPTION_LIMIT, "Too many Mihomo subscriptions")
     if action in {"delete", "refresh"}:
         _require(name in entries, "Unknown Mihomo subscription")
@@ -1784,7 +1942,8 @@ def _plan_subscription(host, args):
     route = args.get("route", state["route"] if count else "direct")
     _require(route in ("direct", "vpn") and (route == "direct" or count),
              "Mihomo VPN routing requires a subscription")
-    if host.subscription_select_group and state.get("dedicated_group"):
+    automatic = request_auto or "failover_order" in state
+    if host.subscription_select_group and state.get("dedicated_group") and not automatic:
         selected = installation["selections"][host.subscription_select_group]
         removes_selection = ((route == "direct" and selected != SUBSCRIPTION_FALLBACK) or
                              (action == "delete" and selected.startswith(f"[NX {name}] ")))
@@ -1792,6 +1951,13 @@ def _plan_subscription(host, args):
     summary = {"name": name, "action": action, "route": route,
                "group": host.subscription_select_group or _subscription_group({"route": route}),
                "subscription_count": count}
+    if automatic:
+        order = list(state.get("failover_order", sorted(entries)))
+        if action == "upsert" and name not in entries:
+            order.append(name)
+        if action == "delete":
+            order.remove(name)
+        summary.update(automatic=True, failover_order=order)
     body = _json_bytes({"state": state, "summary": summary, "url": args.get("url"),
                         "target": _target_revision(host), "installation": installation})
     revision = hmac.digest(_subscription_key(create=True), body, "sha256").hex()
@@ -1861,9 +2027,15 @@ def _reload_subscriptions(state):
     _installed_health(_subscription_group(state))
     if state["subscriptions"]:
         _subscription_exits(state, strict=True)
-        group = _controller_request(_managed_controller(), "GET", f"/proxies/{SUBSCRIPTION_GROUP}")
+        controller = _managed_controller()
+        path = f"/proxies/{SUBSCRIPTION_GROUP}"
+        group = _controller_request(controller, "GET", path)
+        expected_type = "Fallback" if "failover_order" in state else "Selector"
+        if expected_type == "Fallback" and group.get("fixed"):
+            _clear_automatic_selection(controller, {SUBSCRIPTION_GROUP: group}, [SUBSCRIPTION_GROUP])
+            group = _controller_request(controller, "GET", path)
         selected = group.get("now")
-        _require(group.get("type") == "Selector" and group.get("emptyFallback") == "REJECT"
+        _require(group.get("type") == expected_type and not group.get("fixed") and group.get("emptyFallback") == "REJECT"
                  and isinstance(group.get("all"), list) and isinstance(selected, str) and selected in group["all"]
                  and selected not in {"DIRECT", "REJECT", "COMPATIBLE"},
                  "Mihomo VPN group has no active subscription exit")
@@ -1948,9 +2120,8 @@ def _check_subscription_rollback(host, transaction, *, allow_restored):
                  "Mihomo subscription rollback refused after configuration drift")
         if not allow_restored:
             expected = transaction["selections"]
-            dedicated = after.get("dedicated_group")
-            if dedicated and not before.get("dedicated_group"):
-                expected = {**expected, dedicated: SUBSCRIPTION_FALLBACK}
+            if host.subscription_select_group:
+                expected = _expected_adopted_selections(after, expected)
             _require(_adopted_selections(host, after) == expected,
                      "Mihomo subscription rollback refused after a selector change")
 
@@ -2027,6 +2198,8 @@ def _apply_subscription(host, args):
     elif action == "delete":
         del entries[name]
     after = {"route": route, "subscriptions": entries}
+    if preview["summary"].get("automatic") and (entries or host.subscription_select_group):
+        after["failover_order"] = preview["summary"]["failover_order"]
     if host.subscription_select_group and (entries or before.get("dedicated_group")):
         after["dedicated_group"] = host.subscription_select_group
     if before == after:
@@ -2337,7 +2510,7 @@ def handle(op, args, policy):
     required = set(OPERATIONS[op])
     optional = set()
     if op.startswith("mihomo.subscription."):
-        optional = {"name", "url", "route", "group", "exit"}
+        optional = {"name", "url", "route", "group", "exit", "automatic"}
     elif op.startswith("mihomo.provider."):
         optional = {"domain", "domain_type", "fake_ip"}
     _require(required <= set(args) <= required | optional, "Invalid Mihomo arguments")

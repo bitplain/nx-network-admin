@@ -560,13 +560,13 @@ class DedicatedSubscriptionTest(unittest.TestCase):
         proxies = {}
         for group in self.live["proxy-groups"]:
             name = group["name"]
-            if group["type"] == "fallback":
-                proxies[name] = {"type": "Fallback", "now": "primary", "all": group["proxies"]}
-                continue
             available = group.get("proxies", []) + [
                 row["name"] for provider in group.get("use", []) for row in providers[provider]["proxies"]
             ]
             now = self.selected.get(name)
+            if group["type"] == "fallback":
+                proxies[name] = {"type": "Fallback", "now": available[0], "all": available}
+                continue
             proxies[name] = {"type": "Selector", "now": now if now in available else available[0], "all": available}
         if (method, path) == ("GET", "/proxies"):
             return {"proxies": proxies}
@@ -645,6 +645,27 @@ class DedicatedSubscriptionTest(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), self.original)
         self.assertFalse((self.state / "subscriptions.json").exists())
         self.assertTrue(all(path == "/proxies/NX-VPN" for path in self.put_paths))
+
+    def test_ordered_failover_is_opt_in_preserves_proxy_and_rolls_back(self):
+        self.apply({**self.upsert, "name": "z-first"})
+        legacy = self.config.read_bytes()
+        migration = self.apply({**self.upsert, "name": "a-second", "automatic": True})
+        groups = yaml.safe_load(self.config.read_bytes())["proxy-groups"]
+        named = {group["name"]: group for group in groups}
+        self.assertEqual(named["NX-VPN"]["type"], "fallback")
+        self.assertEqual(named["NX-VPN"]["proxies"], ["NX-VPN-SUBSCRIPTIONS", "PROXY"])
+        self.assertEqual(named["NX-VPN-SUBSCRIPTIONS"]["use"], ["nx-sub-z-first", "nx-sub-a-second"])
+        self.assertIn(self.proxy_block, self.config.read_bytes())
+        self.assertEqual(yaml.safe_load(self.config.read_bytes())["rules"], yaml.safe_load(legacy)["rules"])
+        self.assertTrue(self.inventory()["subscription_automatic"])
+        two = self.config.read_bytes()
+        added = self.apply({**self.upsert, "name": "m-third", "automatic": True})
+        groups = yaml.safe_load(self.config.read_bytes())["proxy-groups"]
+        self.assertEqual(groups[-1]["use"], ["nx-sub-z-first", "nx-sub-a-second", "nx-sub-m-third"])
+        self.rollback(added)
+        self.assertEqual(self.config.read_bytes(), two)
+        self.rollback(migration)
+        self.assertEqual(self.config.read_bytes(), legacy)
 
     def test_flow_yaml_retains_existing_proxy_bytes_and_rule_order(self):
         fallback = b'{"name": "PROXY","type":"fallback", "proxies":["DIRECT"],"interval":300}'

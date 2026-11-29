@@ -145,3 +145,34 @@ func TestSubscriptionFallbackRejectsUnsafeArguments(t *testing.T) {
 		}
 	}
 }
+
+func TestAutomaticVPNExitPreviewExposesPriorityWithoutSubscriptionURL(t *testing.T) {
+	var calls []string
+	c := testController(t, func(_ context.Context, node host, op string, args map[string]any, dest any) error {
+		if op == "wg.inventory" {
+			return mockJSON(dest, clusterSnapshot(node))
+		}
+		if op != "mihomo.subscription.preview" || args["automatic"] != true || args["action"] != "upsert" {
+			t.Fatalf("unexpected request: %s %#v", op, args)
+		}
+		calls = append(calls, node.ID)
+		return mockJSON(dest, map[string]any{
+			"revision": "rev-" + node.ID, "state_fingerprint": strings.Repeat("a", 64),
+			"summary": map[string]any{
+				"route": "vpn", "group": "NX-VPN", "automatic": true, "subscription_count": 2,
+				"failover_order": []string{"primary", "backup"}, "url": args["url"],
+			},
+		})
+	})
+	plan, err := c.preview(t.Context(), proposal{
+		Kind: "mihomo.subscription", Hosts: []string{"a", "b"}, Name: "backup",
+		Action: "upsert", Route: "vpn", Automatic: true, URL: "https://example.test/?key=fixture-secret",
+	})
+	if err != nil || !slices.Equal(calls, []string{"b", "a"}) {
+		t.Fatalf("unexpected preview: %v, %v", err, calls)
+	}
+	raw, err := json.Marshal(plan)
+	if err != nil || !strings.Contains(string(raw), `"failover_order":["primary","backup"]`) || strings.Contains(string(raw), "fixture-secret") {
+		t.Fatalf("public preview missing priority or leaked URL: %v %s", err, raw)
+	}
+}

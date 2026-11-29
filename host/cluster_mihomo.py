@@ -76,8 +76,11 @@ def read_profile(*, check_runtime=False):
     if check_runtime:
         mihomo._installed_health(mihomo._subscription_group(state))
         mihomo._subscription_exits(state, strict=True)
-    return {"format": FORMAT, "version": mihomo.RELEASE, "route": state["route"],
-            "rules": rules, "subscriptions": subscriptions}
+    profile = {"format": FORMAT, "version": mihomo.RELEASE, "route": state["route"],
+               "rules": rules, "subscriptions": subscriptions}
+    if "failover_order" in state:
+        profile["failover_order"] = state["failover_order"]
+    return profile
 
 
 def profile_info(profile):
@@ -170,7 +173,8 @@ def unique_fields(pairs):
 def decode_profile(raw):
     require(0 < len(raw) <= MAX_PROFILE, "The Mihomo profile exceeds the transfer limit")
     profile = json.loads(raw, object_pairs_hook=unique_fields)
-    require(isinstance(profile, dict) and set(profile) == {"format", "version", "route", "rules", "subscriptions"}
+    fields = {"format", "version", "route", "rules", "subscriptions"}
+    require(isinstance(profile, dict) and fields <= set(profile) <= fields | {"failover_order"}
             and type(profile["format"]) is int and profile["format"] == FORMAT
             and profile["version"] == mihomo.RELEASE and profile["route"] in ("direct", "vpn"),
             "Unsupported Mihomo transfer profile")
@@ -196,6 +200,9 @@ def decode_profile(raw):
         digest = mihomo._digest(body)
         payloads[digest] = body
         state["subscriptions"][name] = {"url": url, "digest": digest}
+    if "failover_order" in profile:
+        state["failover_order"] = profile["failover_order"]
+        mihomo._validate_failover_order(state)
     require(encoded_profile(profile) == raw, "Unexpected Mihomo transfer encoding")
     return profile, state, payloads
 

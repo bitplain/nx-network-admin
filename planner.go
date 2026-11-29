@@ -49,6 +49,7 @@ type proposal struct {
 	Domain       string   `json:"domain,omitempty"`
 	DomainType   string   `json:"domain_type,omitempty"`
 	FakeIP       bool     `json:"fake_ip,omitempty"`
+	Automatic    bool     `json:"automatic,omitempty"`
 	Action       string   `json:"action,omitempty"`
 	URL          string   `json:"url,omitempty"`
 	Route        string   `json:"route,omitempty"`
@@ -538,6 +539,9 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 				return out, err
 			}
 		}
+		if p.Automatic && p.Action != "upsert" {
+			return out, errors.New("Автопереключение при создании указывается только для нового VPN-выхода")
+		}
 		validGroup := subscriptionGroupPattern.MatchString(p.Group) && p.Group == strings.TrimSpace(p.Group)
 		if p.Action == "select" {
 			if !subscriptionName.MatchString(p.Name) || !validGroup || p.Exit < 1 || p.Exit > 30 || p.URL != "" || p.Route != "" {
@@ -553,6 +557,11 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 			out.Summary = "Вернуть PROXY в группе " + p.Group
 		} else if p.Group != "" || p.Exit != 0 {
 			return out, errors.New("Группа и номер выхода нужны для выбора выхода подписки")
+		} else if p.Action == "automatic" {
+			if p.Name != "" || p.URL != "" || p.Route != "" {
+				return out, errors.New("Включение автопереключения использует текущие подписки")
+			}
+			out.Summary = "Включить автопереключение VPN-выходов"
 		} else if p.Action == "route" {
 			if p.Name != "" || p.URL != "" || p.Route == "" {
 				return out, errors.New("Для переключения укажите только маршрут")
@@ -570,6 +579,9 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 					return out, errors.New("Нужна HTTPS-ссылка на подписку")
 				}
 				out.args["url"] = p.URL
+				if p.Automatic {
+					out.args["automatic"] = true
+				}
 			} else if p.URL != "" {
 				return out, errors.New("Ссылка нужна только при добавлении или замене подписки")
 			}
@@ -623,12 +635,14 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 				subscriptionState = row.SubscriptionState
 			}
 			var summary struct {
-				Name              string `json:"name,omitempty"`
-				Action            string `json:"action"`
-				Route             string `json:"route"`
-				SubscriptionCount int    `json:"subscription_count"`
-				Group             string `json:"group,omitempty"`
-				ExitLabel         string `json:"exit_label,omitempty"`
+				Name              string   `json:"name,omitempty"`
+				Action            string   `json:"action"`
+				Route             string   `json:"route"`
+				SubscriptionCount int      `json:"subscription_count"`
+				Group             string   `json:"group,omitempty"`
+				ExitLabel         string   `json:"exit_label,omitempty"`
+				Automatic         bool     `json:"automatic,omitempty"`
+				FailoverOrder     []string `json:"failover_order,omitempty"`
 			}
 			if err := json.Unmarshal(row.Summary, &summary); err != nil {
 				return out, errRPC
@@ -636,6 +650,23 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 			summary.Name, summary.Action = p.Name, p.Action
 			if summary.Route != "vpn" && summary.Route != "direct" {
 				return out, errRPC
+			}
+			if (p.Automatic || p.Action == "automatic") && !summary.Automatic {
+				return out, errRPC
+			}
+			if summary.Automatic {
+				if summary.Group != "NX-VPN" && summary.Group != "DIRECT" || len(summary.FailoverOrder) != summary.SubscriptionCount || len(summary.FailoverOrder) > 3 {
+					return out, errRPC
+				}
+				seen := make(map[string]bool, len(summary.FailoverOrder))
+				for _, name := range summary.FailoverOrder {
+					if !subscriptionName.MatchString(name) || seen[name] {
+						return out, errRPC
+					}
+					seen[name] = true
+				}
+			} else {
+				summary.FailoverOrder = nil
 			}
 			switch p.Action {
 			case "select":
@@ -647,7 +678,10 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 					return out, errRPC
 				}
 			default:
-				summary.Group, summary.ExitLabel = "", ""
+				summary.ExitLabel = ""
+				if !summary.Automatic {
+					summary.Group = ""
+				}
 			}
 			row.Summary, _ = json.Marshal(summary)
 		}
