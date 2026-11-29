@@ -113,9 +113,9 @@
     "panel": "\u003e=0.2.1"
   },
   "setup": "/nx/setup",
-  "signature": "9pcGIq2bkHukKeuhJcUKUBZ8jesmEgULkZIDOSMgviRmJVYHt2Uu7Lo2DbMHw8HGoR5JmZo/UW906sSmg8FvAg==",
+  "signature": "97k2DfoePVSlTyxz15F7iy3cchkikwM5GTcgS+jB+kpvDNnB0EhymPZkMjVSO9NIlk675P1dwLzTyfXwKQqpBw==",
   "slug": "nx-network-admin",
   "ui": "/",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "webhook": "/nx/events"
 }

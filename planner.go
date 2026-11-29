@@ -55,6 +55,31 @@ type proposal struct {
 	Route        string   `json:"route,omitempty"`
 	Group        string   `json:"group,omitempty"`
 	Exit         int      `json:"exit,omitempty"`
+	Members      []string `json:"members,omitempty"`
+}
+
+type mihomoFallbackSummary struct {
+	Group  string   `json:"group"`
+	Before []string `json:"before"`
+	After  []string `json:"after"`
+}
+
+func safeMihomoMember(name string) bool {
+	return subscriptionGroupPattern.MatchString(name) && name == strings.TrimSpace(name) && !strings.ContainsAny(name, "/?#@=&:")
+}
+
+func validMihomoMembers(members []string) bool {
+	if len(members) == 0 || len(members) > 128 {
+		return false
+	}
+	seen := make(map[string]bool, len(members))
+	for _, name := range members {
+		if !safeMihomoMember(name) || seen[name] {
+			return false
+		}
+		seen[name] = true
+	}
+	return true
 }
 
 type hostPreview struct {
@@ -528,6 +553,19 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 		} else {
 			out.Summary = "Создать список правил " + p.Provider
 		}
+	case "mihomo.fallback":
+		if !safeMihomoMember(p.Group) || !validMihomoMembers(p.Members) {
+			return out, errors.New("Укажите существующую группу Mihomo и непустой список выходов по порядку")
+		}
+		if len(order) == 2 {
+			var err error
+			order, out.active, _, _, err = c.clusterOrder(ctx, order, "")
+			if err != nil {
+				return out, err
+			}
+		}
+		out.args["group"], out.args["members"] = p.Group, p.Members
+		out.Summary = "Изменить порядок выходов в " + p.Group
 	case "mihomo.subscription":
 		if p.Route != "" && p.Route != "direct" && p.Route != "vpn" {
 			return out, errors.New("Укажите допустимый режим подписок")
@@ -601,6 +639,7 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 	var revoked *wgRevokeSummary
 	var subscriptionState string
 	var ruleChangeGroup string
+	var fallbackBefore []string
 	for _, id := range order {
 		row := hostPreview{ID: id}
 		target, _ := c.lookupHost(id)
@@ -683,6 +722,18 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 					summary.Group = ""
 				}
 			}
+			row.Summary, _ = json.Marshal(summary)
+		}
+		if p.Kind == "mihomo.fallback" {
+			var summary mihomoFallbackSummary
+			if json.Unmarshal(row.Summary, &summary) != nil || summary.Group != p.Group ||
+				!validMihomoMembers(summary.Before) || !slices.Equal(summary.After, p.Members) {
+				return out, errRPC
+			}
+			if fallbackBefore != nil && !slices.Equal(summary.Before, fallbackBefore) {
+				return out, errors.New("Текущий порядок выходов различается на узлах пары")
+			}
+			fallbackBefore = summary.Before
 			row.Summary, _ = json.Marshal(summary)
 		}
 		if p.Kind == "mihomo.domain" || p.Kind == "mihomo.provider" {
@@ -853,6 +904,18 @@ func (c *controller) apply(id string) (applyView, error) {
 			if err != nil || *summary.Present != (reply.Token != "") {
 				applyErr = errors.New("Не удалось подтвердить отзыв профиля WireGuard")
 				unknown = true
+				break
+			}
+		}
+		if p.kind == "mihomo.fallback" {
+			var summary mihomoFallbackSummary
+			if json.Unmarshal(h.Summary, &summary) != nil {
+				applyErr, unknown = errRPC, true
+				break
+			}
+			if (!slices.Equal(summary.Before, summary.After)) != (reply.Token != "") {
+				applyErr = errors.New("Узел не подтвердил ожидаемое изменение порядка выходов")
+				unknown = reply.Token == ""
 				break
 			}
 		}

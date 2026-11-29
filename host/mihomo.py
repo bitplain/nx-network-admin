@@ -104,6 +104,8 @@ OPERATIONS = {
     "mihomo.domain.apply": ("provider", "domain", "domain_type", "revision"),
     "mihomo.provider.preview": ("provider", "group"),
     "mihomo.provider.apply": ("provider", "group", "revision"),
+    "mihomo.fallback.preview": ("group", "members"),
+    "mihomo.fallback.apply": ("group", "members", "revision"),
     "mihomo.subscription.preview": ("action",),
     "mihomo.subscription.apply": ("action", "revision"),
     "mihomo.rollback": ("token",),
@@ -646,6 +648,43 @@ def _inventory(host):
     return result
 
 
+def _public_proxy_name(name):
+    return (isinstance(name, str) and GROUP_PATTERN.fullmatch(name) and name == name.strip()
+            and not re.search(r"[/?#@=&:]", name))
+
+
+def _fallback_catalog(host, config, proxies):
+    if host.managed or not host.controller:
+        return {}
+    groups = config.get("proxy-groups") or []
+    if not isinstance(groups, list):
+        return {}
+    static_names = sorted({item["name"] for item in (config.get("proxies") or [])
+                           if isinstance(item, dict) and _public_proxy_name(item.get("name"))
+                           and not item.get("dialer-proxy")
+                           and (proxies.get(item["name"]) or {}).get("type") in SUBSCRIPTION_TYPES})
+    reserved = _dedicated_groups(host.subscription_state)
+    result = {}
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        name, members = group.get("name"), group.get("proxies")
+        if (group.get("type") != "fallback" or not _public_proxy_name(name) or name in reserved
+                or any(group.get(key) for key in ("include-all", "include-all-proxies", "include-all-providers",
+                                                "filter", "exclude-filter", "exclude-type"))
+                or not isinstance(members, list) or not 1 <= len(members) <= 128
+                or not all(_public_proxy_name(member) for member in members)
+                or len(set(members)) != len(members)):
+            continue
+        live = proxies.get(name) or {}
+        order = live.get("all")
+        if live.get("type") != "Fallback" or not isinstance(order, list) or order[:len(members)] != members:
+            continue
+        suffix = order[len(members):]
+        result[name] = (members, suffix, [proxy for proxy in static_names if proxy not in members and proxy not in suffix])
+    return result
+
+
 def _exit_groups(host):
     try:
         proxies = _object(_controller_request(host.controller, "GET", "/proxies").get("proxies"))
@@ -654,6 +693,11 @@ def _exit_groups(host):
                      if entries else {})
     except ValueError:
         return []
+    try:
+        config = _yaml_object(_host_config(host))
+    except (ValueError, OSError):
+        config = {}
+    catalog = _fallback_catalog(host, config, proxies)
     safe_labels, subscribed = {}, {}
     for name in entries:
         provider = providers.get(SUBSCRIPTION_PROVIDER_PREFIX + name) or {}
@@ -676,7 +720,11 @@ def _exit_groups(host):
         return [name for name in (group.get("all") or []) if isinstance(name, str)]
 
     result, listed = [], set()
-    for name in dict.fromkeys([SUBSCRIPTION_FALLBACK, SUBSCRIPTION_GROUP, *host.subscription_groups]):
+    configured_groups = config.get("proxy-groups") or []
+    fallbacks = [group["name"] for group in configured_groups if isinstance(group, dict)
+                 and group.get("type") == "fallback" and _public_proxy_name(group.get("name"))
+                 and group["name"] != SUBSCRIPTION_CHAIN]
+    for name in dict.fromkeys([SUBSCRIPTION_FALLBACK, SUBSCRIPTION_GROUP, *host.subscription_groups, *fallbacks]):
         group = proxies.get(name) or {}
         if group.get("type") not in {"Fallback", "Selector", "URLTest", "LoadBalance"}:
             continue
@@ -698,7 +746,11 @@ def _exit_groups(host):
             if item == active:
                 active_label = public
         listed.update(ordered)
-        result.append({"name": name, "type": group["type"], "active": active_label, "members": members})
+        row = {"name": name, "type": group["type"], "active": active_label, "members": members}
+        if name in catalog:
+            configured, _, available = catalog[name]
+            row.update(editable=True, configured=configured, available=available)
+        result.append(row)
     standalone = []
     for name, proxy in sorted(proxies.items()):
         if (not isinstance(proxy, dict) or proxy.get("type") not in SUBSCRIPTION_TYPES
@@ -1725,6 +1777,174 @@ def _adopted_candidate(host, raw, before, after):
     return candidate
 
 
+def _fallback_config(raw, name, members):
+    source = raw.decode()
+    try:
+        _require(not any(isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None)
+                         for event in yaml.parse(source)), "Mihomo group editing requires YAML without aliases")
+        root = yaml.compose(source, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as error:
+        raise ValueError("Invalid Mihomo YAML") from error
+    _require(isinstance(root, yaml.MappingNode), "Invalid Mihomo group configuration")
+    groups = _yaml_entry(root, "proxy-groups")
+    _require(isinstance(groups, yaml.SequenceNode) and all(isinstance(group, yaml.MappingNode) for group in groups.value),
+             "Invalid Mihomo group configuration")
+    matches = []
+    for group in groups.value:
+        label = _yaml_entry(group, "name")
+        if isinstance(label, yaml.ScalarNode) and label.value == name:
+            matches.append(group)
+    _require(len(matches) == 1, "Expected one existing Mihomo group")
+    field = _yaml_entry(matches[0], "proxies")
+    _require(isinstance(field, yaml.SequenceNode) and field.value, "Expected an existing list of Mihomo proxies")
+    first = field.start_mark.index
+    last = field.end_mark.index if field.flow_style else field.value[-1].end_mark.index
+    encoded = json.dumps(members, ensure_ascii=False)
+    if not field.flow_style:
+        # Replace the block list in place. Keep the existing field header and inline comment.
+        line_start = source.rfind("\n", 0, first) + 1
+        prefix = source[line_start:first]
+        _require(not prefix.strip(), "Unsupported Mihomo group indentation")
+        encoded = "\n".join(("- " if index == 0 else prefix + "- ") + json.dumps(member, ensure_ascii=False)
+                            for index, member in enumerate(members))
+    candidate = (source[:first] + encoded + source[last:]).encode()
+    expected = _yaml_object(raw)
+    for group in expected["proxy-groups"]:
+        if group.get("name") == name:
+            group["proxies"] = members
+            break
+    _require(_yaml_object(candidate) == expected, "Editing a Mihomo group changed an unrelated setting")
+    return candidate
+
+
+def _fallback_runtime(proxies):
+    return {
+        "groups": {name: {"all": group["all"], "fixed": group.get("fixed") or ""}
+                   for name, group in proxies.items() if isinstance(group, dict)
+                   and group.get("type") == "Fallback" and isinstance(group.get("all"), list)},
+        "selections": {name: group["now"] for name, group in proxies.items() if isinstance(group, dict)
+                       and group.get("type") == "Selector" and isinstance(group.get("now"), str) and group["now"]},
+    }
+
+
+def _fallback_proxies(host):
+    return _object(_controller_request(host.controller, "GET", "/proxies").get("proxies"))
+
+
+def _plan_fallback(host, args):
+    _require(not host.managed, "Select an existing operator-managed Mihomo group")
+    name, members = args["group"], args["members"]
+    _require(_public_proxy_name(name) and isinstance(members, list) and 1 <= len(members) <= 128
+             and all(_public_proxy_name(member) for member in members) and len(set(members)) == len(members),
+             "Invalid Mihomo group or member list")
+    _adopted_live_config(host)
+    original, info = _read(host.config)
+    proxies = _fallback_proxies(host)
+    catalog = _fallback_catalog(host, _yaml_object(original), proxies)
+    _require(name in catalog, "Select an existing editable Mihomo fallback group")
+    before, suffix, available = catalog[name]
+    _require(set(members) <= set(before) | set(available), "Choose exits already configured in Mihomo")
+    runtime = _fallback_runtime(proxies)
+    fixed = runtime["groups"][name]["fixed"]
+    _require(not fixed or fixed in members or fixed in suffix, "Return the Mihomo group to automatic selection before removing its pinned exit")
+    candidate = _fallback_config(original, name, members) if before != members else original
+    summary = {"group": name, "before": before, "after": members}
+    transaction = {
+        "kind": "fallback_members", "status": "pending", "target": _target_revision(host),
+        "group": name, "before": _digest(original), "after": _digest(candidate), "runtime": runtime,
+        "members_after": members + suffix, "mode": stat.S_IMODE(info.st_mode), "uid": info.st_uid, "gid": info.st_gid,
+    }
+    return {"revision": _digest(_json_bytes(transaction)), "summary": summary}, original, candidate, transaction
+
+
+def _fallback_expected(transaction, after):
+    old = transaction["runtime"]
+    if not after:
+        return old
+    name = transaction["group"]
+    group = {**old["groups"][name], "all": transaction["members_after"]}
+    return {**old, "groups": {**old["groups"], name: group}}
+
+
+def _fallback_reload(host, expected):
+    _adopted_live_config(host)
+    _controller_request(host.controller, "PUT", "/configs?force=false", b"{}")
+    current = _fallback_proxies(host)
+    for name, choice in expected["selections"].items():
+        group = _object(current.get(name))
+        _require(group.get("type") == "Selector" and choice in group.get("all", []),
+                 "Mihomo lost an existing selector choice")
+        if group.get("now") != choice:
+            _controller_request(host.controller, "PUT", "/proxies/" + urllib.parse.quote(name, safe=""),
+                                _json_bytes({"name": choice}))
+    for name, entry in expected["groups"].items():
+        group = _object(current.get(name))
+        _require(group.get("type") == "Fallback" and group.get("all") == entry["all"],
+                 "Mihomo did not load the expected fallback order")
+        if (group.get("fixed") or "") != entry["fixed"]:
+            path = "/proxies/" + urllib.parse.quote(name, safe="")
+            if entry["fixed"]:
+                _controller_request(host.controller, "PUT", path, _json_bytes({"name": entry["fixed"]}))
+            else:
+                _controller_request(host.controller, "DELETE", path)
+    _require(_fallback_runtime(_fallback_proxies(host)) == expected, "Mihomo did not preserve its existing exit choices")
+
+
+def _check_fallback_rollback(host, transaction, *, pending):
+    _require(not host.managed and _target_revision(host) == transaction["target"],
+             "Mihomo fallback rollback refused after target drift")
+    _adopted_live_config(host)
+    raw, info = _read(host.config)
+    checksum = _digest(raw)
+    accepted = {transaction["after"]}
+    if pending:
+        accepted.add(transaction["before"])
+    _require(checksum in accepted and (stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid) ==
+             (transaction["mode"], transaction["uid"], transaction["gid"]),
+             "Mihomo fallback rollback refused after configuration drift")
+    if not pending:
+        _require(_fallback_runtime(_fallback_proxies(host)) == _fallback_expected(transaction, True),
+                 "Mihomo fallback rollback refused after exit choice drift")
+    return checksum
+
+
+def _restore_fallback(host, transaction):
+    checksum = _check_fallback_rollback(host, transaction, pending=True)
+    if checksum != transaction["before"]:
+        original = _read(_adopted_config_snapshot(transaction["before"]), private=True)[0]
+        _require(_digest(original) == transaction["before"], "Invalid Mihomo fallback backup")
+        _write(host.config, original, transaction["mode"], (transaction["uid"], transaction["gid"]))
+    if _fallback_runtime(_fallback_proxies(host)) != transaction["runtime"]:
+        _fallback_reload(host, transaction["runtime"])
+
+
+def _apply_fallback(host, args):
+    plan, original, candidate, transaction = _plan_fallback(host, args)
+    _require(args["revision"] == plan["revision"], "Mihomo fallback preview is stale")
+    if original == candidate:
+        return {"token": "", "changed": False}
+    with tempfile.TemporaryDirectory(prefix=".nx-fallback-validation-", dir=host.config.parent) as directory:
+        staged = Path(directory) / "config.yaml"
+        _write(staged, candidate)
+        _validate_config(host.binary, staged, host.home)
+    _require(_plan_fallback(host, args)[0]["revision"] == plan["revision"], "Mihomo fallback preview is stale")
+    _adopted_save_config(original)
+    transaction["token"] = secrets.token_hex(16)
+    _store_transaction(transaction, begin=True)
+    try:
+        _write(host.config, candidate, transaction["mode"], (transaction["uid"], transaction["gid"]))
+        _fallback_reload(host, _fallback_expected(transaction, True))
+    except (ValueError, OSError) as error:
+        try:
+            _restore_fallback(host, transaction)
+            _finish_transaction(transaction, "rolled_back")
+        except (ValueError, OSError) as restore_error:
+            raise MihomoRecoveryError("Mihomo fallback change needs recovery", transaction["token"]) from restore_error
+        raise ValueError("Mihomo fallback change failed; the previous configuration was restored") from error
+    _finish_transaction(transaction, "applied")
+    return {"token": transaction["token"], "changed": True}
+
+
 def _adopted_selections(host, state=None):
     proxies = _object(_controller_request(host.controller, "GET", "/proxies").get("proxies"))
     if host.subscription_select_group:
@@ -2398,6 +2618,8 @@ def _recover(policy):
                 _restore_subscriptions(_Host(policy), transaction)
             elif transaction["kind"] == "provider":
                 _restore_created_provider(_Host(policy), transaction)
+            elif transaction["kind"] == "fallback_members":
+                _restore_fallback(_Host(policy), transaction)
             else:
                 _restore_install(transaction, pending=True)
             _finish_transaction(transaction, "rolled_back")
@@ -2418,6 +2640,8 @@ def _rollback(host, args):
         _check_subscription_rollback(host, transaction, allow_restored=False)
     elif transaction["kind"] == "provider":
         _check_created_provider_rollback(host, transaction, pending=False)
+    elif transaction["kind"] == "fallback_members":
+        _check_fallback_rollback(host, transaction, pending=False)
     else:
         _require(host.managed, "No managed Mihomo installation to roll back")
         _require(not host.subscription_state["subscriptions"], "Mihomo uninstall refused after subscription changes")
@@ -2434,6 +2658,8 @@ def _rollback(host, args):
             _restore_subscriptions(host, transaction)
         elif transaction["kind"] == "provider":
             _restore_created_provider(host, transaction)
+        elif transaction["kind"] == "fallback_members":
+            _restore_fallback(host, transaction)
         else:
             _restore_install(transaction)
         _finish_transaction(transaction, "rolled_back")
@@ -2523,6 +2749,8 @@ def handle(op, args, policy):
             return _plan_rules(_Host(policy), args, append_domain=True)[0]
         if op == "mihomo.provider.preview":
             return _plan_created_provider(_Host(policy), args)[0]
+        if op == "mihomo.fallback.preview":
+            return _plan_fallback(_Host(policy), args)[0]
         if op == "mihomo.install.preview":
             return _plan_install(_Host(policy))
         if op == "mihomo.probe":
@@ -2539,6 +2767,8 @@ def handle(op, args, policy):
                 return _apply_rules(host, args, append_domain=True)
             if op == "mihomo.provider.apply":
                 return _apply_created_provider(host, args)
+            if op == "mihomo.fallback.apply":
+                return _apply_fallback(host, args)
             if op == "mihomo.install.apply":
                 return _apply_install(host, args)
             if op == "mihomo.subscription.apply":

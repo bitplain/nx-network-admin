@@ -41,6 +41,8 @@ METHODS = {
     "mihomo.domain.apply": ({"provider", "domain", "domain_type", "revision"}, set()),
     "mihomo.provider.preview": ({"provider", "group"}, {"domain", "domain_type", "fake_ip"}),
     "mihomo.provider.apply": ({"provider", "group", "revision"}, {"domain", "domain_type", "fake_ip"}),
+    "mihomo.fallback.preview": ({"group", "members"}, set()),
+    "mihomo.fallback.apply": ({"group", "members", "revision"}, set()),
     "mihomo.subscription.preview": ({"action"}, {"name", "url", "route", "group", "exit", "automatic"}),
     "mihomo.subscription.apply": ({"action", "revision"}, {"name", "url", "route", "group", "exit", "automatic"}),
     "mihomo.rollback": ({"token"}, set()),

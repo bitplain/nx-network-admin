@@ -19,6 +19,7 @@ const operations = {
   "mihomo.domain": "Добавить домен",
   "mihomo.provider": "Создать список правил",
   "mihomo.subscription": "Управление VPN-подписками",
+  "mihomo.fallback": "Настроить выходы",
   "cluster.adopt": "Подключение готового кластера",
   "cluster.create": "Создание кластера",
 };
@@ -897,6 +898,11 @@ function renderPeers() {
   get("peers").replaceChildren(scroll);
 }
 
+function needsSubscriptionSetup(mihomo) {
+  return mihomo?.subscriptions_managed === true && !mihomo.subscription_dedicated_group &&
+    !values(mihomo.subscription_groups).length && !values(mihomo.exit_groups).some((group) => group.editable === true);
+}
+
 function renderSubscriptions(host, mihomo) {
   const section = element("section", "subscriptions");
   const head = element("header", "subscription-header");
@@ -916,9 +922,7 @@ function renderSubscriptions(host, mihomo) {
     route.append(element("span", "muted", groups.length ? "Выходы подписок" : "Маршрут управляемых правил"), tag(routes[mihomo.route], mihomo.route === "vpn" ? "ok" : ""));
     info.append(route);
     if (dedicatedGroup) {
-      const message = dedicatedReady ? "Группа Mihomo · " + dedicatedGroup :
-        "Группа " + dedicatedGroup + " создастся при добавлении первой подписки.";
-      info.append(element("p", "muted", message));
+      if (dedicatedReady) info.append(element("p", "muted", "Группа Mihomo · " + dedicatedGroup));
       const selected = subscriptionPublicText(mihomo.subscription_dedicated_selection);
       const validSelection = selected === "PROXY" ||
         (selected.startsWith("VPN: ") && subscriptionName.test(selected.slice(5)));
@@ -931,7 +935,7 @@ function renderSubscriptions(host, mihomo) {
   }
   if (editable) {
     const add = { action: "upsert" };
-    if (!state.clusterWrites && targetChoices("mihomo.subscription", host.id, add).length) {
+    if (needsSubscriptionSetup(mihomo) && !state.clusterWrites && targetChoices("mihomo.subscription", host.id, add).length) {
       actions.append(button("Добавить VPN-выход", () => openOperation("mihomo.subscription", host.id, add), "button primary compact"));
     }
     const route = { action: "route" };
@@ -939,7 +943,8 @@ function renderSubscriptions(host, mihomo) {
       actions.append(button(groups.length ? "Настроить доступность выходов" : "Изменить маршрут", () => openOperation("mihomo.subscription", host.id, route)));
     }
     const enableAutomatic = { action: "automatic" };
-    if (!automatic && subscriptions.length && targetChoices("mihomo.subscription", host.id, enableAutomatic).length) {
+    if (!dedicatedGroup && !automatic && subscriptions.length &&
+        targetChoices("mihomo.subscription", host.id, enableAutomatic).length) {
       actions.append(button("Включить автопереключение", () => openOperation("mihomo.subscription", host.id, enableAutomatic)));
     }
     const fallback = { action: "fallback", group: dedicatedGroup };
@@ -994,7 +999,7 @@ function renderSubscriptions(host, mihomo) {
   return section;
 }
 
-function renderExitGroup(group) {
+function renderExitGroup(host, group, showActions) {
   const section = element("section", "exit-group");
   const head = element("header", "exit-group-header");
   const automatic = group.type === "Fallback";
@@ -1020,13 +1025,20 @@ function renderExitGroup(group) {
   }
   if (members.childElementCount) section.append(members);
   else section.append(element("p", "muted", "Состав группы недоступен."));
+  const target = { group: group.name };
+  if (showActions && automatic && targetChoices("mihomo.fallback", host.id, target).length) {
+    const configure = button(operations["mihomo.fallback"], () => openOperation("mihomo.fallback", host.id, target));
+    configure.setAttribute("aria-label", "Настроить выходы группы " + group.name);
+    section.append(configure);
+  }
   return section;
 }
 
 function renderVpnExits() {
   const ordered = hostsInDisplayOrder(state.hosts);
   const add = { action: "upsert" };
-  const source = state.clusterWrites && ordered.find((host) => targetChoices("mihomo.subscription", host.id, add).length);
+  const source = state.clusterWrites && ordered.find((host) => needsSubscriptionSetup(inventory(host.id).mihomo) &&
+    targetChoices("mihomo.subscription", host.id, add).length);
   const actions = source ? [button("Добавить VPN-выход", () => openOperation("mihomo.subscription", source.id, add), "button primary")] : [];
   get("vpn-exit-actions").replaceChildren(...actions);
   const nodes = ordered.map((host) => {
@@ -1042,12 +1054,20 @@ function renderVpnExits() {
       return article;
     }
     const groups = element("div", "exit-groups");
+    const pair = values(state.cluster?.hosts);
+    const showActions = !state.clusterWrites || pair[0] === host.id;
     for (const group of values(mihomo.exit_groups)) {
-      if (subscriptionPublicText(group?.name)) groups.append(renderExitGroup(group));
+      if (subscriptionPublicText(group?.name)) groups.append(renderExitGroup(host, group, showActions));
     }
     if (groups.childElementCount) article.append(groups);
     else article.append(empty("Mihomo не вернул данные о группах выходов."));
-    article.append(renderSubscriptions(host, mihomo));
+    if (needsSubscriptionSetup(mihomo)) {
+      article.append(renderSubscriptions(host, mihomo));
+    } else if (values(mihomo.subscriptions).length) {
+      const subscriptions = element("details", "legacy-vpn-subscriptions");
+      subscriptions.append(element("summary", "", "Подписки"), renderSubscriptions(host, mihomo));
+      article.append(subscriptions);
+    }
     return article;
   });
   get("vpn-exit-hosts").replaceChildren(...(nodes.length ? nodes : [empty(state.loaded ? "В реестре нет подключённых узлов." : "Загрузка узлов…")]));
@@ -1213,7 +1233,7 @@ async function refresh() {
   });
 }
 
-const clusterWriteKinds = new Set(["wg.peer", "wg.revoke", "mihomo.rules", "mihomo.domain", "mihomo.provider", "mihomo.subscription"]);
+const clusterWriteKinds = new Set(["wg.peer", "wg.revoke", "mihomo.rules", "mihomo.domain", "mihomo.provider", "mihomo.subscription", "mihomo.fallback"]);
 
 function sharedRuleProviders(hosts) {
   const sets = hosts.map((id) => values(inventory(id).mihomo?.providers)
@@ -1245,6 +1265,8 @@ function eligibleHosts(kind) {
       case "mihomo.domain": return data.mihomo?.installed === true && sharedRuleProviders([id]).length > 0;
       case "mihomo.provider": return data.mihomo?.installed === true && sharedProviderGroups([id]).length > 0;
       case "mihomo.subscription": return data.mihomo?.installed === true && data.mihomo.subscriptions_managed === true;
+      case "mihomo.fallback": return data.mihomo?.installed === true &&
+        values(data.mihomo.exit_groups).some((group) => group.type === "Fallback" && group.editable === true);
       default: return false;
     }
   });
@@ -1330,12 +1352,18 @@ function subscriptionCanTarget(id, source, details) {
   return !details?.name || values(mihomo.subscriptions).some((item) => item.name === details.name);
 }
 
+function editableFallback(id, name) {
+  return values(inventory(id).mihomo?.exit_groups).find((group) =>
+    group.name === name && group.type === "Fallback" && group.editable === true && Array.isArray(group.configured));
+}
+
 function targetChoices(kind, id = "", provider = null) {
   if (kind === "wg.revoke") return revokeChoices(provider);
   const hosts = eligibleHosts(kind);
   const single = hosts.filter((host) => (!id || host.id === id) &&
     (kind !== "wg.peer" || peerInterfaces([host.id]).length) &&
-    (kind !== "mihomo.subscription" || subscriptionCanTarget(host.id, id, provider)));
+    (kind !== "mihomo.subscription" || subscriptionCanTarget(host.id, id, provider)) &&
+    (kind !== "mihomo.fallback" || editableFallback(host.id, provider?.group)));
   const choices = state.clusterWrites ? [] : single.map((host) => ({ ids: [host.id], label: hostName(host.id) }));
   const { cluster } = state;
   if (!cluster || !cluster.hosts.every((hostId) => hosts.some((host) => host.id === hostId))) return choices;
@@ -1355,6 +1383,13 @@ function targetChoices(kind, id = "", provider = null) {
   if (kind === "mihomo.subscription" && cluster.hosts.includes(id) &&
       cluster.hosts.every((hostId) => subscriptionCanTarget(hostId, id, provider))) {
     choices.unshift(pair);
+  }
+  if (kind === "mihomo.fallback" && cluster.hosts.includes(id)) {
+    const current = editableFallback(id, provider?.group)?.configured;
+    if (current && cluster.hosts.every((hostId) => {
+      const members = editableFallback(hostId, provider?.group)?.configured;
+      return members?.length === current.length && members.every((name, index) => name === current[index]);
+    })) choices.unshift(pair);
   }
   return choices;
 }
@@ -1591,6 +1626,87 @@ function subscriptionFields(action, name, mihomo) {
   return fields;
 }
 
+function fallbackCandidates(hosts, group) {
+  const [first = [], ...others] = hosts.map((host) => values(editableFallback(host, group)?.available));
+  return first.filter((name) => others.every((list) => list.includes(name)));
+}
+
+function fallbackFields(group, host) {
+  const existing = editableFallback(host, group);
+  const entries = [...existing.configured];
+  const field = element("fieldset", "span-all fallback-fields");
+  field.id = "fallback-fields";
+  const name = element("input");
+  name.name = "group";
+  name.type = "hidden";
+  name.value = group;
+  const rows = element("ol", "fallback-order");
+  const append = element("div", "fallback-append");
+  const label = element("label", "", "Добавить настроенный выход");
+  const selection = element("select");
+  const add = button("Добавить", () => {
+    if (!selection.value) return;
+    entries.push(selection.value);
+    renderRows(entries.length - 1);
+  });
+  label.append(selection);
+  append.append(label, add);
+  selection.addEventListener("change", () => { add.disabled = !selection.value; });
+  field.addEventListener("targetchange", refreshCandidates);
+
+  function refreshCandidates() {
+    const candidates = [...new Set([...fallbackCandidates(checkedHosts(), group), ...existing.configured])]
+      .filter((exit) => !entries.includes(exit));
+    selectOptions(selection, candidates.map((exit) => [exit, exit]), "Выберите выход");
+    append.hidden = !candidates.length;
+    add.disabled = !selection.value;
+  }
+
+  function move(index, step, action) {
+    const next = index + step;
+    [entries[index], entries[next]] = [entries[next], entries[index]];
+    renderRows(next, action);
+  }
+
+  function renderRows(focus, action = 0) {
+    rows.replaceChildren(...entries.map((exit, index) => {
+      const row = element("li");
+      const line = element("div", "fallback-member");
+      const controls = element("div", "fallback-member-actions");
+      const input = element("input");
+      input.type = "hidden";
+      input.name = "member";
+      input.value = exit;
+      const up = button("↑", () => move(index, -1, 0));
+      const down = button("↓", () => move(index, 1, 1));
+      const remove = button("Убрать", () => {
+        entries.splice(index, 1);
+        renderRows(Math.min(index, entries.length - 1), 2);
+      });
+      up.disabled = index === 0;
+      down.disabled = index === entries.length - 1;
+      remove.disabled = entries.length < 2;
+      up.setAttribute("aria-label", "Поднять " + exit);
+      down.setAttribute("aria-label", "Опустить " + exit);
+      remove.setAttribute("aria-label", "Убрать " + exit + " из группы");
+      controls.append(up, down, remove);
+      line.append(element("code", "", exit), controls, input);
+      row.append(line);
+      return row;
+    }));
+    refreshCandidates();
+    const controls = rows.children[focus]?.querySelectorAll("button");
+    if (controls) (controls[action].disabled ? [...controls].find((control) => !control.disabled) : controls[action])?.focus();
+  }
+
+  field.append(element("legend", "", "Порядок переключения · " + group), name, rows, append);
+  if (values(existing.members).length > existing.configured.length) {
+    field.append(element("p", "help", "Выходы из подписок сохранят свой порядок после этого списка."));
+  }
+  renderRows();
+  return field;
+}
+
 function openOperation(kind, id = "", details = null) {
   const choices = targetChoices(kind, id, details);
   if (!choices.length) return;
@@ -1601,7 +1717,7 @@ function openOperation(kind, id = "", details = null) {
   get("plan-preview").hidden = true;
   const subscription = kind === "mihomo.subscription";
   get("editor-heading").textContent = subscription ? (details.action === "upsert" && !details.name ? "Добавить VPN-выход" : subscriptionActions[details.action]) : operations[kind];
-  get("editor-context").textContent = subscription ? sections["vpn-exits"] : kind.startsWith("wg.") || kind === "gateway" ? "WireGuard" : "Mihomo";
+  get("editor-context").textContent = subscription || kind === "mihomo.fallback" ? sections["vpn-exits"] : kind.startsWith("wg.") || kind === "gateway" ? "WireGuard" : "Mihomo";
   const revoke = kind === "wg.revoke";
   const remove = revoke || subscription && details.action === "delete";
   const applyButton = get("apply-plan");
@@ -1624,6 +1740,7 @@ function openOperation(kind, id = "", details = null) {
       notice("editor-error");
       renderPlanInterfaces();
       renderPlanRuleChoices();
+      get("fallback-fields")?.dispatchEvent(new Event("targetchange"));
     });
     return label;
   });
@@ -1645,6 +1762,7 @@ function openOperation(kind, id = "", details = null) {
   }
   if (kind === "mihomo.domain" || kind === "mihomo.provider") fields = ruleChangeFields(kind);
   if (subscription) fields = subscriptionFields(details.action, details.name, inventory(id).mihomo);
+  if (kind === "mihomo.fallback") fields = [fallbackFields(details.group, id)];
   get("plan-fields").replaceChildren(...fields);
   renderPlanInterfaces();
   renderPlanRuleChoices();
@@ -1685,6 +1803,19 @@ function readPlan() {
     if (kind === "mihomo.provider") {
       plan.group = read("group");
       if (input.has("fake_ip")) plan.fake_ip = true;
+    }
+  }
+  if (kind === "mihomo.fallback") {
+    plan.group = read("group");
+    plan.members = input.getAll("member");
+    if (!plan.members.length) throw new Error("Добавьте хотя бы один выход.");
+    const current = values(editableFallback(hosts[0], plan.group)?.configured);
+    if (plan.members.length === current.length && plan.members.every((name, index) => name === current[index])) {
+      throw new Error("Измените состав или порядок выходов.");
+    }
+    const available = fallbackCandidates(hosts, plan.group);
+    if (plan.members.some((name) => !current.includes(name) && !available.includes(name))) {
+      throw new Error("Один из выбранных выходов отсутствует на выбранных узлах.");
     }
   }
   if (kind === "mihomo.subscription") {
@@ -1842,6 +1973,20 @@ function renderPreview(plan, request) {
         ["Порядок переключения", values(failover_order).map(subscriptionPublicText).filter(Boolean).join(" → ")],
         [groups.length ? "Доступность выходов в группах" : "Маршрут управляемых правил", Object.hasOwn(routes, route) ? routes[route] : ""],
         ["Подписок после применения", Number.isInteger(subscription_count) ? subscription_count : null],
+      ]));
+    } else if (request.kind === "mihomo.fallback") {
+      const proposed = host.summary || {};
+      const numbered = (entries) => {
+        const list = element("ol", "fallback-preview-order");
+        for (const member of values(entries).map(subscriptionPublicText).filter(Boolean)) {
+          list.append(element("li", "", member));
+        }
+        return list;
+      };
+      item.append(detailList([
+        ["Группа", proposed.group],
+        ["Сейчас", numbered(proposed.before)],
+        ["После применения", numbered(proposed.after)],
       ]));
     } else if (request.kind === "mihomo.domain" || request.kind === "mihomo.provider") {
       const proposed = host.summary || {};
