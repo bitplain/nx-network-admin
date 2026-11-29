@@ -21,6 +21,7 @@ import (
 
 	"github.com/nx-panel/addon-kit/addon"
 	"golang.org/x/crypto/bcrypt"
+	"nx-network-admin/observer"
 )
 
 //go:embed nx-addon.json ui
@@ -118,7 +119,12 @@ func (c *controller) routes(mux *http.ServeMux) {
 			return
 		}
 		result := make(map[string]any, 2)
-		for _, query := range []struct{ name, op string }{{"wireguard", "wg.inventory"}, {"mihomo", "mihomo.inventory"}} {
+		queries := []struct{ name, op string }{{"observer", "observer.inventory"}}
+		if r.URL.Query().Get("view") != "observer" {
+			queries = append(queries, struct{ name, op string }{"wireguard", "wg.inventory"},
+				struct{ name, op string }{"mihomo", "mihomo.inventory"})
+		}
+		for _, query := range queries {
 			var data json.RawMessage
 			if err := c.rpc(r.Context(), h, query.op, nil, &data); err != nil {
 				result[query.name+"_error"] = err.Error()
@@ -281,7 +287,25 @@ func hashPassword() error {
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "version" {
-		fmt.Println("0.1.1")
+		fmt.Println("0.1.2")
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "observe" {
+		flags := flag.NewFlagSet("observe", flag.ExitOnError)
+		filename := flags.String("config", "/etc/nx-network-observer/observer.json", "private observer config")
+		check := flags.Bool("check", false, "verify configuration and credentials without running")
+		_ = flags.Parse(os.Args[2:])
+		if *check {
+			if err := observer.ValidateConfig(*filename); err != nil {
+				log.Fatal(err)
+			}
+			return
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := observer.Run(ctx, *filename); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 	if len(os.Args) == 2 && os.Args[1] == "hash-password" {

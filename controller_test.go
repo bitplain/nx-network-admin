@@ -185,6 +185,26 @@ func TestAPIMutationsRequireAuthorizationAndOrigin(t *testing.T) {
 	}
 }
 
+func TestObserverInventoryOnlyUsesObserverRPC(t *testing.T) {
+	var operations []string
+	c := testController(t, func(_ context.Context, h host, op string, _ map[string]any, dest any) error {
+		operations = append(operations, op)
+		if h.ID != "b" || op != "observer.inventory" {
+			t.Fatal("observer poll reached an unexpected host or subsystem")
+		}
+		return mockJSON(dest, map[string]string{"vip_owner": "not_local"})
+	})
+	mux := http.NewServeMux()
+	c.routes(mux)
+	req := httptest.NewRequest(http.MethodGet, "https://addon.example/api/hosts/b/inventory?view=observer", nil)
+	req.SetBasicAuth("admin", "test-password-one")
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || len(operations) != 1 || !strings.Contains(w.Body.String(), `"observer":{"vip_owner":"not_local"}`) {
+		t.Fatalf("unexpected observer response %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestSubscriptionURLIsKeptOutOfPreviewAndJournal(t *testing.T) {
 	const link = "https://sub.example.test/provider?token=test-sensitive-subscription"
 	c := testController(t, func(_ context.Context, _ host, op string, args map[string]any, dest any) error {

@@ -4,6 +4,7 @@ const get = (id) => document.getElementById(id);
 const sections = {
   wireguard: "WireGuard",
   mihomo: "Mihomo",
+  monitoring: "Мониторинг",
   jobs: "Журнал операций",
 };
 const operations = {
@@ -36,11 +37,34 @@ const statuses = {
 };
 const dateTime = new Intl.DateTimeFormat("ru-RU", { dateStyle: "medium", timeStyle: "short" });
 const shortTime = new Intl.DateTimeFormat("ru-RU", { timeStyle: "short" });
+const observationTime = new Intl.DateTimeFormat("ru-RU", { dateStyle: "medium", timeStyle: "medium" });
 const number = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
+const observerRefreshMs = 5000;
+const observerRequestTimeoutMs = 8000;
+const vipFreshnessMs = 15000;
+const exitFreshnessMs = 90000;
+const exitStatuses = {
+  up: ["Доступен", "ok"],
+  down: ["Недоступен", "error"],
+  unknown: ["Неизвестно", "warn"],
+};
+const observerEvents = {
+  vip_acquired: ["VIP появился", "ok"],
+  vip_lost: ["VIP ушёл с узла", "warn"],
+  exit_down: ["Отказ выхода", "error"],
+  exit_recovered: ["Выход восстановлен", "ok"],
+};
+const telegramDelivery = {
+  sent: ["Отправлено в Telegram", "ok"],
+  failed: ["Ошибка отправки в Telegram", "error"],
+  pending: ["Ожидает отправки в Telegram", "warn"],
+};
 const state = {
   hosts: [],
   cluster: null,
   inventory: new Map(),
+  observers: new Map(),
+  observerRequest: null,
   jobs: [],
   loading: false,
   loaded: false,
@@ -87,9 +111,9 @@ function errorText(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function api(path, body) {
+async function api(path, body, signal) {
   const headers = { Accept: "application/json" };
-  const options = { headers, credentials: "same-origin", cache: "no-store" };
+  const options = { headers, credentials: "same-origin", cache: "no-store", signal };
   if (body !== undefined) {
     options.method = "POST";
     headers["Content-Type"] = "application/json";
@@ -204,6 +228,7 @@ function renderShell() {
       link.removeAttribute("aria-current");
     }
   }
+  syncMonitoring();
 }
 
 function renderHosts() {
@@ -237,6 +262,195 @@ function renderHosts() {
     return card;
   });
   get("host-strip").replaceChildren(...(items.length ? items : [empty(state.loaded ? "В реестре нет подключённых узлов." : "Загрузка узлов…")]));
+}
+
+function observationDate(value) {
+  return typeof value === "string" ? Date.parse(value) : NaN;
+}
+
+function observationTimestamp(value) {
+  const date = observationDate(value);
+  if (!Number.isFinite(date)) return element("span", "", missing);
+  const time = element("time", "", observationTime.format(date));
+  time.dateTime = new Date(date).toISOString();
+  return time;
+}
+
+function observationFresh(value, now, threshold) {
+  return Math.abs(now - observationDate(value)) <= threshold;
+}
+
+function observerResult(data, previous) {
+  if (data.observer && typeof data.observer === "object" && !Array.isArray(data.observer)) {
+    return { data: data.observer, error: false };
+  }
+  if (data.observer_error || data.error) return { data: previous?.data, error: true };
+  return {};
+}
+
+function monitoredNode(id, now) {
+  const entry = state.observers.get(id) || {};
+  const { data, error } = entry;
+  return { id, data, error, fresh: !error && observationFresh(data?.checked_at, now, vipFreshnessMs) };
+}
+
+function vipStatus(nodes, addresses) {
+  const owners = nodes.filter(({ data, fresh }) => fresh && data.vip_owner === "local");
+  const freshAddresses = new Set(nodes.filter(({ data, fresh }) => fresh && data.vip).map(({ data }) => data.vip));
+  if (freshAddresses.size > 1) return ["Узлы сообщают разные адреса VIP", "error"];
+  if (owners.length > 1) return ["Двойной владелец VIP", "error", owners.map(({ id }) => hostName(id)).join(", ")];
+  const candidate = owners.length ? "VIP виден на узле " + hostName(owners[0].id) + "." : "";
+  if (nodes.some(({ data, error, fresh }) => data && !error && !fresh)) {
+    return ["Данные о владельце VIP устарели", "warn", candidate];
+  }
+  if (!addresses.length || nodes.some(({ data, fresh }) => !fresh || !data.vip || !["local", "not_local"].includes(data.vip_owner))) {
+    return ["Владелец VIP неизвестен", "warn", candidate];
+  }
+  if (!owners.length) return ["VIP отсутствует на узлах", "error"];
+  return ["Владелец подтверждён", "ok", hostName(owners[0].id)];
+}
+
+function renderVIP(nodes) {
+  const addresses = [...new Set(nodes.map(({ data }) => data?.vip).filter((vip) => typeof vip === "string" && vip))];
+  const [label, tone, description] = vipStatus(nodes, addresses);
+  const card = element("div", "observer-vip " + tone);
+  const address = element("div", "observer-vip-address");
+  address.append(element("span", "observer-label", "Виртуальный IP"), element("strong", "mono", addresses.join(" / ") || missing));
+  const status = element("div", "observer-vip-status");
+  status.append(element("p", "", label));
+  if (description) status.append(element("span", "muted", description));
+  card.append(address, status);
+  return card;
+}
+
+function renderObserverNode(node, now) {
+  const { id, data, error, fresh } = node;
+  const card = element("section", "observer-node");
+  const heading = element("div", "observer-node-head");
+  heading.append(element("h3", "", hostName(id)));
+  const stateTag = error ? tag("Ошибка чтения", "warn")
+    : !data ? tag("Нет данных")
+      : fresh ? tag("Данные получены", "ok") : tag("Данные устарели", "warn");
+  heading.append(stateTag);
+  card.append(heading);
+  if (!data) return card;
+
+  card.append(detailList([
+    ["Последняя проверка", observationTimestamp(data.checked_at)],
+    ["VIP на узле", fresh && data.vip_owner === "local" ? tag("Есть", "ok")
+      : fresh && data.vip_owner === "not_local" ? tag("Отсутствует") : tag("Неизвестно", "warn")],
+  ]));
+  const exits = values(data.exits).filter((exit) => typeof exit?.name === "string" && exit.name);
+  if (!exits.length) {
+    card.append(element("p", "observer-muted", "Нет наблюдаемых выходов."));
+    return card;
+  }
+  const list = element("ul", "observer-list");
+  for (const exit of exits) {
+    const checked = Number.isFinite(observationDate(exit.checked_at));
+    const current = checked && observationFresh(exit.checked_at, now, exitFreshnessMs);
+    const [label, tone] = !checked ? ["Ожидает проверки", ""]
+      : !current ? ["Данные устарели", "warn"]
+        : Object.hasOwn(exitStatuses, exit.status) ? exitStatuses[exit.status] : exitStatuses.unknown;
+    const row = element("li", "observer-exit");
+    const title = element("div", "observer-exit-title");
+    title.append(element("span", "", exit.name), tag(label, tone));
+    const meta = element("div", "observer-meta");
+    if (checked) meta.append(observationTimestamp(exit.checked_at));
+    if (current && exit.status === "up" && Number.isFinite(exit.delay_ms) && exit.delay_ms >= 0) {
+      meta.append(element("span", "", number.format(exit.delay_ms) + " мс"));
+    }
+    row.append(title);
+    if (meta.childElementCount) row.append(meta);
+    list.append(row);
+  }
+  card.append(list);
+  return card;
+}
+
+function renderObserverEvents(nodes) {
+  const events = nodes.flatMap(({ id, data }) => values(data?.events)
+    .filter((event) => event && Number.isFinite(observationDate(event.at)))
+    .map((event) => ({ ...event, host: id })));
+  events.sort((left, right) => observationDate(right.at) - observationDate(left.at));
+  if (!events.length) return empty("Оповещений пока нет.");
+  const list = element("ol", "observer-list observer-event-list");
+  for (const event of events.slice(0, 12)) {
+    const [label, tone] = Object.hasOwn(observerEvents, event.kind) ? observerEvents[event.kind] : ["Событие", ""];
+    const row = element("li", "observer-event");
+    const heading = element("div", "observer-event-head");
+    heading.append(tag(label, tone), observationTimestamp(event.at));
+    row.append(heading);
+    if (typeof event.message === "string" && event.message) row.append(element("p", "", event.message));
+    const meta = element("div", "observer-meta");
+    meta.append(element("span", "", hostName(event.host)));
+    if (Object.hasOwn(telegramDelivery, event.delivery)) meta.append(tag(...telegramDelivery[event.delivery]));
+    row.append(meta);
+    list.append(row);
+  }
+  return list;
+}
+
+function renderMonitoring() {
+  const now = Date.now();
+  const nodes = state.hosts.map(({ id }) => monitoredNode(id, now));
+  const groups = new Map();
+  if (state.cluster) {
+    groups.set("cluster", state.cluster.hosts.map((id) => monitoredNode(id, now)));
+  } else {
+    for (const node of nodes) {
+      const vip = node.data?.vip;
+      if (typeof vip !== "string" || !vip) continue;
+      if (!groups.has(vip)) groups.set(vip, []);
+      groups.get(vip).push(node);
+    }
+  }
+  get("observer-vips").replaceChildren(...[...groups.values()].map(renderVIP));
+  const nodeContent = nodes.map((node) => renderObserverNode(node, now));
+  if (!nodes.length) {
+    nodeContent.push(empty(state.loaded ? "В реестре нет подключённых узлов." : "Загрузка состояния узлов…"));
+  } else if (!nodes.some(({ data, error }) => data || error)) {
+    nodeContent.unshift(element("p", "observer-muted", "Данные мониторинга недоступны"));
+  }
+  get("observer-nodes").replaceChildren(...nodeContent);
+  get("observer-events").replaceChildren(renderObserverEvents(nodes));
+}
+
+function monitoringVisible() {
+  return !get("view-monitoring").hidden && !document.hidden;
+}
+
+async function refreshObservers() {
+  if (state.loading || state.observerRequest || !state.hosts.length) return;
+  const controller = new AbortController();
+  state.observerRequest = controller;
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(observerRequestTimeoutMs)]);
+  const hosts = state.hosts;
+  try {
+    const entries = await Promise.all(hosts.map(async ({ id }) => {
+      try {
+        const data = await api("/api/hosts/" + encodeURIComponent(id) + "/inventory?view=observer", undefined, signal);
+        return [id, observerResult(data, state.observers.get(id))];
+      } catch {
+        return [id, observerResult({ error: true }, state.observers.get(id))];
+      }
+    }));
+    if (!controller.signal.aborted) {
+      state.observers = new Map(entries);
+      renderMonitoring();
+    }
+  } finally {
+    state.observerRequest = null;
+  }
+}
+
+function syncMonitoring() {
+  if (!monitoringVisible()) {
+    state.observerRequest?.abort();
+    return;
+  }
+  renderMonitoring();
+  void refreshObservers();
 }
 
 function peerRows() {
@@ -489,6 +703,7 @@ function renderActions() {
 async function refresh() {
   if (state.loading) return;
   state.loading = true;
+  state.observerRequest?.abort();
   get("refresh").disabled = true;
   get("sync-state").textContent = "Обновление…";
   notice("main-error");
@@ -508,16 +723,19 @@ async function refresh() {
         state.hosts = hosts;
         state.cluster = values(data.cluster?.hosts).length === 2 && typeof data.cluster?.interface === "string" ? data.cluster : null;
         state.inventory = new Map(entries);
+        state.observers = new Map(entries.map(([id, entry]) => [id, observerResult(entry, state.observers.get(id))]));
       } catch (error) {
         state.hosts = [];
         state.cluster = null;
         state.inventory.clear();
+        state.observers.clear();
         notice("main-error", "Не удалось получить список узлов. " + errorText(error));
       } finally {
         state.loaded = true;
         renderHosts();
         renderPeers();
         renderMihomo();
+        if (monitoringVisible()) renderMonitoring();
         renderActions();
       }
     })(),
@@ -1202,6 +1420,8 @@ window.addEventListener("pagehide", () => {
   clearProfile();
 });
 window.addEventListener("hashchange", renderShell);
+document.addEventListener("visibilitychange", syncMonitoring);
+window.setInterval(syncMonitoring, observerRefreshMs);
 get("refresh").addEventListener("click", refresh);
 get("interface-filter").addEventListener("change", renderPeers);
 get("peer-search").addEventListener("input", renderPeers);

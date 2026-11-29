@@ -19,6 +19,7 @@
       <nav class="nav" aria-label="Управление сетью">
         <a href="#wireguard" class="nav-item" data-section="wireguard" aria-current="page"><span class="nav-icon icon-tunnel" aria-hidden="true"></span>WireGuard</a>
         <a href="#mihomo" class="nav-item" data-section="mihomo"><span class="nav-icon icon-rules" aria-hidden="true"></span>Mihomo</a>
+        <a href="#monitoring" class="nav-item" data-section="monitoring"><span class="nav-icon icon-monitor" aria-hidden="true"></span>Мониторинг</a>
         <a href="#jobs" class="nav-item" data-section="jobs"><span class="nav-icon icon-journal" aria-hidden="true"></span>Журнал</a>
       </nav>
       <div class="sidebar-foot"><span class="small-lamp" aria-hidden="true"></span><span>Панель оператора</span></div>
@@ -65,6 +66,25 @@
             </div>
           </header>
           <div id="mihomo-hosts" class="mihomo-hosts"></div>
+        </section>
+        <section id="view-monitoring" aria-labelledby="title-monitoring" hidden>
+          <header class="section-header">
+            <div>
+              <h1 id="title-monitoring">Мониторинг</h1>
+              <p>Виртуальный IP, доступность VPN-выходов и оповещения.</p>
+            </div>
+          </header>
+          <div id="observer-vips" class="observer-vips"></div>
+          <div class="observer-layout">
+            <article class="board" aria-labelledby="observer-nodes-heading">
+              <header class="board-header"><h2 id="observer-nodes-heading">Узлы наблюдения</h2></header>
+              <div id="observer-nodes" class="observer-nodes"></div>
+            </article>
+            <article class="board" aria-labelledby="observer-events-heading">
+              <header class="board-header"><h2 id="observer-events-heading">Последние оповещения</h2></header>
+              <div id="observer-events"></div>
+            </article>
+          </div>
         </section>
         <section id="view-jobs" aria-labelledby="title-jobs" hidden>
           <header class="section-header">

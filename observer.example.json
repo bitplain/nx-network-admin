@@ -1,0 +1,10 @@
+{
+  "node": "apu-a",
+  "vip": "192.168.10.10",
+  "mihomo_address": "127.0.0.1:9090",
+  "mihomo_secret_file": "/etc/mihomo/controller-secret",
+  "exits": ["exit-example"],
+  "probe_url": "https://www.gstatic.com/generate_204",
+  "telegram_token_file": "/root/nx-network-telegram.token",
+  "telegram_chat_id": "-1000000000000"
+}

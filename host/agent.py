@@ -4,12 +4,15 @@
 import fcntl
 import json
 import os
+import pwd
+import ipaddress
 import stat
 import sys
 from pathlib import Path
 
 POLICY = Path("/etc/nx-network-agent/policy.json")
 STATE = Path("/var/lib/nx-network-agent")
+OBSERVER_STATUS = Path("/var/lib/nx-network-observer/status.json")
 MODULES = Path("/usr/local/lib/nx-network-agent")
 MAX_REQUEST = 65536
 
@@ -29,6 +32,7 @@ METHODS = {
     "mihomo.subscription.apply": ({"action", "revision"}, {"name", "url", "route"}),
     "mihomo.rollback": ({"token"}, set()),
     "mihomo.probe": ({"provider", "domain"}, set()),
+    "observer.inventory": (set(), set()),
 }
 
 
@@ -62,11 +66,82 @@ def validate(raw):
     return op, args
 
 
+def write_allowed(rules, subsystem):
+    if rules.get("writes_enabled") is not True:
+        return False
+    scopes = rules.get("write_scopes")
+    if scopes is None:
+        return True
+    if not isinstance(scopes, list) or any(scope not in ("wireguard", "mihomo") for scope in scopes):
+        raise ValueError("invalid host write scopes")
+    return ("wireguard" if subsystem == "wg" else "mihomo") in scopes
+
+
+def observer_status():
+    """Only pass known observer fields across the privileged RPC boundary."""
+    try:
+        owner = pwd.getpwnam("nx-network-observer").pw_uid
+        parent = OBSERVER_STATUS.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != owner or parent.st_mode & 0o077:
+            raise ValueError("invalid observer state directory")
+        fd = os.open(OBSERVER_STATUS, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_mode & 0o077:
+                raise ValueError("invalid observer status file")
+            raw = stream.read(262145)
+        if len(raw) > 262144:
+            raise ValueError("observer status is too large")
+        data = json.loads(raw)
+        if not isinstance(data, dict) or data.get("vip_owner") not in ("local", "not_local", "unknown"):
+            raise ValueError("invalid observer status")
+
+        def safe(value, limit):
+            return value if isinstance(value, str) and len(value) <= limit else ""
+
+        def items(value, limit):
+            return [item for item in value[:limit] if isinstance(item, dict)] if isinstance(value, list) else []
+
+        exits = []
+        for item in items(data.get("exits"), 128):
+            name = safe(item.get("name"), 160)
+            status = item.get("status")
+            if not name or status not in ("up", "down", "unknown"):
+                continue
+            row = {"name": name, "status": status, "checked_at": safe(item.get("checked_at"), 64)}
+            delay = item.get("delay_ms")
+            if type(delay) is int and 0 <= delay <= 60000:
+                row["delay_ms"] = delay
+            exits.append(row)
+        events = []
+        for item in items(data.get("events"), 80):
+            fields = {"id": 96, "kind": 40, "message": 512, "at": 64, "delivery": 16}
+            row = {key: val for key, limit in fields.items() if (val := safe(item.get(key), limit))}
+            if all(key in row for key in ("id", "kind", "message", "at")):
+                events.append(row)
+
+        vip = safe(data.get("vip"), 64)
+        if vip:
+            ipaddress.ip_address(vip)
+        return {
+            "node": safe(data.get("node"), 96),
+            "vip": vip,
+            "vip_owner": data["vip_owner"],
+            "checked_at": safe(data.get("checked_at"), 64),
+            "exits": exits,
+            "events": events,
+        }
+    except (FileNotFoundError, KeyError):
+        raise ValueError("Observer is not running on this host") from None
+    except (OSError, TypeError, ValueError):
+        raise ValueError("Observer status is unavailable") from None
+
+
 def execute(op, args, rules):
     mutates = op.endswith(".apply") or op.endswith(".rollback")
     subsystem = op.partition(".")[0]
-    if mutates and rules.get("writes_enabled") is not True:
-        raise ValueError("host policy permits read-only operations")
+    if mutates and not write_allowed(rules, subsystem):
+        raise ValueError("host policy permits read-only operations for this subsystem")
     if subsystem == "wg":
         from wireguard import handle
     else:
@@ -88,6 +163,8 @@ def main():
     try:
         op, args = validate(sys.stdin.buffer.read(MAX_REQUEST + 1))
         rules = policy()
+        if op == "observer.inventory":
+            return {"ok": True, "result": observer_status()}
         STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
         state_stat = STATE.lstat()
         if not stat.S_ISDIR(state_stat.st_mode) or state_stat.st_uid != 0 or state_stat.st_mode & 0o077:

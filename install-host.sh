@@ -36,6 +36,54 @@ case "$mode" in
     *) printf '%s\n' "Mode must be local or ssh" >&2; exit 2 ;;
 esac
 
+private_path() {
+    [ ! -L "$1" ] || return 1
+    if [ -e "$1" ]; then
+        metadata=$(stat -c '%u %a' -- "$1") || return 1
+        permissions=${metadata#* }
+        [ "${metadata%% *}" = 0 ] && [ "$((0$permissions & 077))" -eq 0 ] || return 1
+    fi
+}
+
+policy_dst=/etc/nx-network-agent/policy.json
+for directory in /etc/nx-network-agent /var/lib/nx-network-agent; do
+    if ! private_path "$directory" || { [ -e "$directory" ] && [ ! -d "$directory" ]; }; then
+        printf '%s\n' "Host agent directory must be root-only" >&2
+        exit 1
+    fi
+done
+if ! private_path "$policy_dst" || { [ -e "$policy_dst" ] && [ ! -f "$policy_dst" ]; }; then
+    printf '%s\n' "Host policy must be a root-only regular file" >&2
+    exit 1
+fi
+if [ -n "$policy" ]; then
+    [ -f "$policy" ] || {
+        printf '%s\n' "Host policy file is missing" >&2
+        exit 1
+    }
+    if [ -f "$policy_dst" ] && ! cmp -s "$policy" "$policy_dst"; then
+        printf '%s\n' "Host policy already exists. Review and update it explicitly on this host." >&2
+        exit 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1 || ! python3 - "$policy" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+try:
+    with Path(sys.argv[1]).open("rb") as source:
+        policy = source.read(65537)
+    if len(policy) > 65536 or not isinstance(json.loads(policy), dict):
+        raise ValueError
+except (OSError, ValueError):
+    raise SystemExit(1)
+PY
+    then
+        printf '%s\n' "Validating the host policy requires Python 3 and a valid JSON object" >&2
+        exit 1
+    fi
+fi
+
 missing=
 for package in sudo openssh-client python3 python3-yaml wireguard-tools iproute2 curl ca-certificates openssl; do
     if [ "$(dpkg-query -W -f '${db:Status-Status}' "$package" 2>/dev/null || true)" != installed ]; then
@@ -87,21 +135,19 @@ fi
 install -m 0755 "$base/host/agent.py" /usr/local/sbin/nx-network-agent
 install -d -m 0700 /etc/nx-network-agent /var/lib/nx-network-agent
 
-policy_dst=/etc/nx-network-agent/policy.json
-if [ -n "$policy" ]; then
-    python3 -m json.tool "$policy" >/dev/null
-    if [ -f "$policy_dst" ] && ! cmp -s "$policy" "$policy_dst"; then
-        printf '%s\n' "Host policy already exists. Review and update it explicitly on this host." >&2
-        exit 1
-    fi
-    install -m 0600 "$policy" "$policy_dst"
-elif [ ! -e "$policy_dst" ]; then
-    umask 077
-    if [ "$mode" = local ]; then
-        printf '%s\n' '{"writes_enabled":true,"wg":{"interfaces":[]},"mihomo":{"allow_install":true}}' >"$policy_dst"
-    else
-        printf '%s\n' '{"writes_enabled":false,"wg":{"interfaces":["wg0"]},"mihomo":{}}' >"$policy_dst"
-    fi
+if [ ! -e "$policy_dst" ]; then
+    (
+        umask 077
+        staged=$(mktemp /etc/nx-network-agent/.policy.XXXXXXXX)
+        trap 'rm -f "$staged"' EXIT
+        trap 'exit 1' HUP INT TERM
+        if [ -n "$policy" ]; then
+            cat -- "$policy" >"$staged"
+        else
+            printf '%s\n' '{"writes_enabled":false,"write_scopes":[],"wg":{"interfaces":["wg0"]},"mihomo":{"allow_install":false}}' >"$staged"
+        fi
+        ln -T -- "$staged" "$policy_dst"
+    )
 fi
 
 sudo_rule="$account ALL=(root) NOPASSWD: /usr/local/sbin/nx-network-agent \"\""

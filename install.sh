@@ -14,6 +14,36 @@ if ! command -v python3 >/dev/null 2>&1; then
             debian:12|debian:13|ubuntu:24.04) ;;
             *) printf '%s\n' "Use Debian 12/13 or Ubuntu 24.04" >&2; exit 1 ;;
         esac
+        # Only bootstrap Python on a host with no evidence of local Mihomo.
+        for path in /etc/mihomo /etc/systemd/system/mihomo.service /run/nx-managed-mihomo \
+            /var/lib/nx-network-agent/mihomo/installation.json /etc/nx-network-agent/policy.json \
+            /usr/local/bin/mihomo /usr/bin/mihomo /usr/local/sbin/mihomo /usr/sbin/mihomo; do
+            if [ -e "$path" ] || [ -L "$path" ]; then
+                printf '%s\n' "Review the existing host configuration and install Python 3 before continuing" >&2
+                exit 1
+            fi
+        done
+        state=$(systemctl show --property=LoadState --value mihomo.service 2>/dev/null || true)
+        [ "$state" = not-found ] && ! command -v mihomo >/dev/null 2>&1 || {
+            printf '%s\n' "Unable to establish a fresh Mihomo host. Install Python 3 before continuing." >&2
+            exit 1
+        }
+        [ -r /proc/self/comm ] || {
+            printf '%s\n' "Unable to inspect running processes. Install Python 3 before continuing." >&2
+            exit 1
+        }
+        for process in /proc/[0-9]*/comm; do
+            [ -e "$process" ] || continue
+            if ! IFS= read -r name <"$process"; then
+                [ ! -e "$process" ] && continue
+                printf '%s\n' "Unable to inspect running processes. Install Python 3 before continuing." >&2
+                exit 1
+            fi
+            if [ "$name" = mihomo ]; then
+                printf '%s\n' "Detected a running Mihomo process. Install Python 3 before continuing." >&2
+                exit 1
+            fi
+        done
         umask 022
         export DEBIAN_FRONTEND=noninteractive
         apt-get update </dev/null
@@ -76,6 +106,18 @@ CERTIFICATE = CONFIG_DIR / "tls.crt"
 KEY = CONFIG_DIR / "tls.key"
 LOCAL_SUDO = Path("/etc/sudoers.d") / ACCOUNT
 LOCAL_SUDO_CONTENTS = b'nx-network-admin ALL=(root) NOPASSWD: /usr/local/sbin/nx-network-agent ""\n'
+HOST_POLICY = Path("/etc/nx-network-agent/policy.json")
+MIHOMO_OWNER = Path("/var/lib/nx-network-agent/mihomo/installation.json")
+MIHOMO_CONFIG = Path("/etc/mihomo/config.yaml")
+MIHOMO_SECRET = MIHOMO_CONFIG.with_name("controller-secret")
+MIHOMO_PROVIDER = MIHOMO_CONFIG.parent / "rules/nx-network-admin.yaml"
+MIHOMO_RUNTIME = Path("/run/nx-managed-mihomo")
+MIHOMO_UNIT = Path("/etc/systemd/system/mihomo.service")
+MIHOMO_BINARIES = tuple(Path(directory) / "mihomo" for directory in (
+    "/usr/local/bin", "/usr/bin", "/usr/local/sbin", "/usr/sbin",
+))
+WG_CONFIG = Path("/etc/wireguard/wg0.conf")
+WG_DEVICE = Path("/sys/class/net/wg0")
 LIMITS = {
     ACCOUNT: 50 * 1024 * 1024,
     "install.sh": 128 * 1024,
@@ -89,7 +131,14 @@ LIMITS = {
     "host/wireguard.py": 256 * 1024,
     "SHA256SUMS": 16 * 1024,
 }
-OPTIONAL_LIMITS = {"host/subscriptions.py": 256 * 1024, "THIRD_PARTY_NOTICES.txt": 256 * 1024}
+OPTIONAL_LIMITS = {
+    "host/adopt.py": 64 * 1024,
+    "host/subscriptions.py": 256 * 1024,
+    "THIRD_PARTY_NOTICES.txt": 256 * 1024,
+    "install-observer.sh": 128 * 1024,
+    "nx-network-observer.service": 16 * 1024,
+    "observer.example.json": 64 * 1024,
+}
 PRIVATE_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
 ))
@@ -109,7 +158,7 @@ def parse_arguments():
         argv = [os.fsdecode(value) for value in options.read().split(b"\0")[:-1]]
     parser = InstallArgumentParser(prog="install.sh", allow_abbrev=False)
     parser.add_argument("--method", choices=("script",), default="script")
-    parser.add_argument("--version", metavar="TAG", help="release tag, such as v0.1.1")
+    parser.add_argument("--version", metavar="TAG", help="release tag, such as v0.1.2")
     parser.add_argument("--binary-file", metavar="ARCHIVE", help="install a local release archive")
     parser.add_argument("--sha256", metavar="DIGEST", help="trusted SHA-256 of the release archive")
     parser.add_argument("--opt", action="append", default=[], metavar="KEY=VALUE", help="NX wizard option")
@@ -127,7 +176,7 @@ def parse_arguments():
     if args.purge and not args.uninstall:
         raise InstallError("--purge requires --uninstall")
     if args.version is not None and not TAG.fullmatch(args.version):
-        raise InstallError("Use a release tag such as v0.1.1")
+        raise InstallError("Use a release tag such as v0.1.2")
     if args.sha256 is not None and not DIGEST.fullmatch(args.sha256):
         raise InstallError("Expected a 64-character SHA-256 digest")
     if args.binary_file and not args.sha256:
@@ -155,10 +204,12 @@ def run(*command, **kwargs):
     return subprocess.run(command, check=True, **kwargs)
 
 
-def dependencies(*commands):
+def dependencies(*commands, allow_install=True):
     missing = {"curl": "curl", "openssl": "openssl"}
     packages = [missing[name] for name in commands if shutil.which(name) is None]
     if packages:
+        if not allow_install:
+            raise InstallError("Preparing existing Mihomo adoption requires installed packages: " + ", ".join(packages))
         env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
         run("apt-get", "update", stdin=subprocess.DEVNULL, env=env, umask=0o022)
         run("apt-get", "install", "-y", "--no-install-recommends", *packages,
@@ -240,7 +291,7 @@ def unpack_release(archive, destination, package_name):
         (destination / name).chmod(0o755)
 
 
-def stage_release(args, base, stage, arch):
+def stage_release(args, base, stage, arch, *, allow_dependency_install=True):
     package_name = f"{ACCOUNT}-linux-{arch}"
     archive_name = package_name + ".tar.gz"
     if not args.binary_file and not args.sha256 and (base / ACCOUNT).is_file():
@@ -253,7 +304,7 @@ def stage_release(args, base, stage, arch):
     if args.binary_file:
         shutil.copyfile(args.binary_file, archive)
     else:
-        dependencies("curl")
+        dependencies("curl", allow_install=allow_dependency_install)
         if not args.version:
             if expected:
                 raise InstallError("Use --version with a trusted checksum for a GitHub download")
@@ -266,7 +317,7 @@ def stage_release(args, base, stage, arch):
             args.version = tag
         url = f"https://github.com/{REPOSITORY}/releases/download/{args.version}"
         if not expected:
-            dependencies("openssl")
+            dependencies("openssl", allow_install=allow_dependency_install)
             download(url + "/SHA256SUMS", stage / "SHA256SUMS", 64 * 1024)
             download(url + "/SHA256SUMS.sig", stage / "SHA256SUMS.sig", 1024)
             expected = signed_checksum(stage, archive_name)
@@ -484,6 +535,201 @@ def trusted_directory(path, uid):
     return True
 
 
+def systemd_properties():
+    result = subprocess.run(
+        ["systemctl", "show", "--property=LoadState,ActiveState,FragmentPath,MainPID,NeedDaemonReload,DropInPaths",
+         "mihomo.service"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+    )
+    return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+
+def live_mihomo_processes():
+    processes = {}
+    Path("/proc/self/comm").read_bytes()
+    for comm in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            if comm.read_bytes().strip() != b"mihomo":
+                continue
+            process = comm.parent
+            binary = (process / "exe").readlink()
+            argv = (process / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+            processes[int(process.name)] = (binary, argv)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return processes
+
+
+def present(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def inspect_file(path, limit, *, private=False, executable=False, contents=False, digest=False):
+    if path.resolve() != path:
+        raise ValueError("Unexpected path")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as source:
+        info = os.fstat(source.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & (0o077 if private else 0o022)
+                or (executable and not info.st_mode & 0o100)
+                or not 0 < info.st_size <= limit):
+            raise ValueError("Unexpected file ownership, type, permissions, or size")
+        if digest:
+            return hashlib.file_digest(source, "sha256").hexdigest()
+        if contents:
+            raw = source.read(limit + 1)
+            if len(raw) > limit:
+                raise ValueError("Unexpected file size")
+            return raw
+    return None
+
+
+def uses_expected_config(argv):
+    home, config = None, None
+    options = iter(argv[1:])
+    for option in options:
+        name, separator, value = option.partition(b"=")
+        if name in (b"-d", b"--d") and home is None:
+            home = value if separator else next(options, None)
+        elif name in (b"-f", b"--f") and config is None:
+            config = value if separator else next(options, None)
+        else:
+            return False
+    return home == os.fsencode(MIHOMO_CONFIG.parent) and config in (None, os.fsencode(MIHOMO_CONFIG))
+
+
+def detect_mihomo():
+    ambiguous = ("ambiguous", None)
+    try:
+        service = systemd_properties()
+        processes = live_mihomo_processes()
+        load = service.get("LoadState")
+        if present(MIHOMO_OWNER):
+            owner = json.loads(inspect_file(MIHOMO_OWNER, 4096, private=True, contents=True))
+            hashes = owner.get("files") if isinstance(owner, dict) else None
+            if (not isinstance(hashes, dict) or set(hashes) != {"binary", "config", "provider", "unit"}
+                    or not all(isinstance(value, str) and DIGEST.fullmatch(value) for value in hashes.values())
+                    or not isinstance(owner.get("version"), str) or not TAG.fullmatch(owner["version"])
+                    or load != "loaded" or service.get("FragmentPath") != str(MIHOMO_UNIT)
+                    or service.get("DropInPaths") or service.get("NeedDaemonReload") != "no"):
+                return ambiguous
+            binary = MIHOMO_BINARIES[0]
+            for key, path, limit in (("binary", binary, 96 * 1024 * 1024),
+                                     ("config", MIHOMO_CONFIG, 4 * 1024 * 1024),
+                                     ("unit", MIHOMO_UNIT, 16 * 1024)):
+                if inspect_file(path, limit, executable=key == "binary", digest=True) != hashes[key]:
+                    return ambiguous
+            # Operators may edit the managed provider. Its original hash is not
+            # proof of current ownership, but it must still be a trusted file.
+            inspect_file(MIHOMO_PROVIDER, 4 * 1024 * 1024)
+            if processes and set(processes) != {int(service.get("MainPID", "0"))}:
+                return ambiguous
+            return "addon-managed", binary
+
+        evidence = (*MIHOMO_BINARIES, MIHOMO_CONFIG.parent, MIHOMO_RUNTIME, MIHOMO_UNIT)
+        if (load == "not-found" and not processes and not any(present(path) for path in evidence)
+                and not shutil.which("mihomo")):
+            return "fresh", None
+        if (load != "loaded" or service.get("ActiveState") != "active"
+                or service.get("NeedDaemonReload") != "no"):
+            return ambiguous
+        main_pid = int(service.get("MainPID", "0"))
+        if main_pid <= 1 or set(processes) != {main_pid}:
+            return ambiguous
+        binary, argv = processes[main_pid]
+        if binary not in MIHOMO_BINARIES or not uses_expected_config(argv):
+            return ambiguous
+        inspect_file(binary, 96 * 1024 * 1024, executable=True)
+        inspect_file(MIHOMO_CONFIG, 4 * 1024 * 1024)
+        inspect_file(MIHOMO_SECRET, 4096, private=True)
+        return "existing", binary
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ambiguous
+
+
+def local_install_preflight():
+    mode, binary = detect_mihomo()
+    if mode == "ambiguous":
+        raise InstallError("Unable to identify the local Mihomo installation. Review its service, executable and configuration.")
+    policy = None
+    if present(HOST_POLICY.parent):
+        trusted_directory(HOST_POLICY.parent, os.geteuid())
+        if HOST_POLICY.parent.stat().st_mode & 0o077:
+            raise InstallError("The host policy directory must be root-only")
+    if present(HOST_POLICY):
+        try:
+            policy = json.loads(inspect_file(HOST_POLICY, 65536, private=True, contents=True))
+        except (OSError, ValueError) as error:
+            raise InstallError("The existing root-only host policy must be valid JSON") from error
+        if not isinstance(policy, dict) or not isinstance(policy.get("mihomo", {}), dict):
+            raise InstallError("The existing host policy must contain a valid Mihomo configuration")
+        scopes = policy.get("write_scopes")
+        if scopes is not None and (not isinstance(scopes, list) or
+                                   any(scope not in ("wireguard", "mihomo") for scope in scopes)):
+            raise InstallError("The existing host policy contains invalid write scopes")
+        if mode == "existing" and policy.get("mihomo", {}).get("allow_install") is True:
+            raise InstallError("Disable Mihomo installation in the existing host policy before adopting a local service")
+    return mode, binary, policy
+
+
+def existing_wireguard():
+    if present(WG_CONFIG):
+        try:
+            inspect_file(WG_CONFIG, 4 * 1024 * 1024, private=True)
+        except (OSError, ValueError):
+            return False
+        return True
+    if WG_DEVICE.is_dir():
+        try:
+            check = run("/usr/bin/wg", "show", "interfaces", stdin=subprocess.DEVNULL,
+                        capture_output=True, timeout=5)
+            return b"wg0" in check.stdout.split()
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return False
+
+
+def prepare_local_policy(preflight, package, stage):
+    mode, binary, policy = preflight
+    if policy is not None:
+        return None, policy
+    if mode == "existing":
+        sys.path.insert(0, str(package / "host"))
+        try:
+            from adopt import policy_for
+            policy = policy_for(MIHOMO_CONFIG, MIHOMO_SECRET, binary,
+                                wg0=existing_wireguard())
+        except ModuleNotFoundError as error:
+            if error.name == "yaml":
+                raise InstallError("Co-host adoption requires the python3-yaml package for read-only preflight") from error
+            raise InstallError("The release does not support existing local Mihomo adoption") from error
+        except (OSError, ValueError) as error:
+            raise InstallError("Could not verify the existing Mihomo configuration and authenticated loopback API") from error
+        finally:
+            sys.path.pop(0)
+    else:
+        policy = {"writes_enabled": True, "wg": {"interfaces": []}, "mihomo": {"allow_install": True}}
+    path = stage / "host-policy.json"
+    path.write_text(json.dumps(policy, indent=2) + "\n")
+    return path, policy
+
+
+def should_install_mihomo(args, mode, policy):
+    if args.skip_mihomo or mode != "fresh" or policy.get("writes_enabled") is not True:
+        return False
+    scopes = policy.get("write_scopes")
+    if scopes is not None and "mihomo" not in scopes:
+        return False
+    config = policy.get("mihomo", {})
+    return config.get("allow_install") is True and not config.keys() & {
+        "binary", "config", "home", "controller", "providers",
+    }
+
+
 def remove_controller(purge):
     installed = UNIT_PATH.exists()
     if installed and b"ExecStart=/usr/local/sbin/nx-network-admin\n" not in read_private(UNIT_PATH):
@@ -511,9 +757,17 @@ def remove_controller(purge):
     print("Removed NX Network Admin controller.")
 
 
-def install_controller(args, stage, package):
+def install_controller(args, stage, package, preflight):
     trusted_directory(CONFIG_DIR, 0)
     binary = verify_package(package, args.version)
+    provision_mihomo = False
+    helper_options = []
+    if preflight is not None:
+        policy_file, policy = prepare_local_policy(preflight, package, stage)
+        if policy_file is not None:
+            helper_options = ["--policy", policy_file]
+        provision_mihomo = should_install_mihomo(args, preflight[0], policy)
+        print(f"Local Mihomo: {preflight[0]}", flush=True)
     env, new_claim = environment(args)
     have_config = CONFIG.exists()
     updates = {}
@@ -548,8 +802,11 @@ def install_controller(args, stage, package):
         updates[KEY] = (key, 0o640)
     if args.panel_url or args.claim_code:
         updates[ENVIRONMENT] = (env, 0o600)
+    if preflight is not None and local_install_preflight() != preflight:
+        raise InstallError("The local Mihomo installation or host policy changed during preflight")
     if not args.controller_only:
-        run(package / "install-host.sh", "--mode", "local", stdin=subprocess.DEVNULL, umask=0o022)
+        run(package / "install-host.sh", "--mode", "local", *helper_options,
+            stdin=subprocess.DEVNULL, umask=0o022)
     try:
         account = pwd.getpwnam(ACCOUNT)
     except KeyError:
@@ -562,7 +819,7 @@ def install_controller(args, stage, package):
     trusted_directory(CONFIG_DIR, 0)
     run("install", "-d", "-o", ACCOUNT, "-g", ACCOUNT, "-m", "0700", STATE_DIR)
     run("install", "-d", "-o", "root", "-g", ACCOUNT, "-m", "0750", CONFIG_DIR)
-    if not args.controller_only and not args.skip_mihomo:
+    if provision_mihomo:
         install_mihomo()
     updates[BINARY_PATH] = (binary.read_bytes(), 0o755)
     updates[UNIT_PATH] = ((package / UNIT).read_bytes(), 0o644)
@@ -609,6 +866,7 @@ def main():
     if arch is None:
         raise InstallError("Unsupported architecture")
 
+    preflight = None if args.uninstall or args.controller_only else local_install_preflight()
     descriptor = os.open("/run/lock/nx-network-admin-install.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "wb") as lock:
         info = os.fstat(lock.fileno())
@@ -618,18 +876,22 @@ def main():
         if args.uninstall:
             remove_controller(args.purge)
         else:
+            if preflight is not None and local_install_preflight() != preflight:
+                raise InstallError("The local Mihomo installation or host policy changed while awaiting the installer lock")
             with tempfile.TemporaryDirectory(prefix="nx-network-admin-") as temporary:
                 stage = Path(temporary)
-                package = stage_release(args, Path(sys.argv[1]), stage, arch)
-                install_controller(args, stage, package)
+                package = stage_release(args, Path(sys.argv[1]), stage, arch,
+                                        allow_dependency_install=preflight is None or preflight[0] != "existing")
+                install_controller(args, stage, package, preflight)
 
 
-try:
-    main()
-except InstallError as error:
-    print(f"install: {error}", file=sys.stderr)
-    sys.exit(1)
-except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError):
-    print("install: installation failed. Check the package, system utilities and systemd journal.", file=sys.stderr)
-    sys.exit(1)
+if __name__ == "__main__":
+    try:
+        main()
+    except InstallError as error:
+        print(f"install: {error}", file=sys.stderr)
+        sys.exit(1)
+    except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError):
+        print("install: installation failed. Check the package, system utilities and systemd journal.", file=sys.stderr)
+        sys.exit(1)
 PY
