@@ -544,6 +544,13 @@ function renderHosts() {
       const fields = element("div", "interface-detail");
       if (data.gateway?.interface === device.name) {
         fields.append(tag(data.gateway.enabled ? "Маршрут через Mihomo" : "Шлюз Mihomo недоступен", data.gateway.enabled ? "ok" : "warn"));
+        const setup = data.gateway.bootstrap;
+        if (setup?.endpoint) fields.append(element("p", "", "Endpoint " + setup.endpoint));
+        if (setup?.dns_address) fields.append(element("p", "", "DNS WireGuard " + setup.dns_address));
+        if (setup?.lan_address) {
+          fields.append(element("p", "", "DNS для LAN " + setup.lan_address));
+          fields.append(element("p", "", "Маршрут на роутере " + setup.fake_ip_range + " через " + setup.lan_address));
+        }
       }
       fields.append(element("p", "", "Адреса " + formatScalar(device.addresses)));
       fields.append(element("p", "", "UDP-порт " + formatScalar(device.port)));
@@ -1161,6 +1168,21 @@ function renderPlanInterfaces() {
   const filter = get("interface-filter").value;
   if (!select.value && choices.includes(filter)) select.value = filter;
   if (!select.value && choices.length === 1) select.value = choices[0];
+  renderPeerDefaults();
+}
+
+function renderPeerDefaults() {
+  const endpoint = get("client-endpoint");
+  const dns = get("client-dns");
+  const selected = get("plan-interface")?.value;
+  if (!endpoint || !dns || !selected) return;
+  const hosts = checkedHosts();
+  const gateway = inventory(hosts[0]).gateway;
+  const ready = gateway?.enabled === true && gateway.interface === selected;
+  const suggestedEndpoint = ready && hosts.length === 1 ? gateway.bootstrap?.endpoint : "";
+  endpoint.placeholder = suggestedEndpoint || "vpn.example.com:51820";
+  endpoint.required = !suggestedEndpoint;
+  dns.placeholder = (ready ? gateway.dns_address : "") || "10.8.0.1";
 }
 
 function interfaceSelect() {
@@ -1170,6 +1192,7 @@ function interfaceSelect() {
   select.id = "plan-interface";
   select.name = "interface";
   select.required = true;
+  select.addEventListener("change", renderPeerDefaults);
   field.append(select);
   return field;
 }
@@ -1179,9 +1202,9 @@ function peerFields() {
     interfaceSelect(),
     textField({ name: "name", label: "Имя клиента", placeholder: "phone", maxLength: 32, pattern: "[a-z0-9][a-z0-9_\\-]{0,31}", help: "Строчные латинские буквы, цифры, дефис и подчёркивание.", required: true }),
     textField({ name: "allowed_ips", label: "Адреса клиента", placeholder: "10.8.0.25/32", help: "Адреса через пробел или запятую.", required: true }),
-    textField({ name: "endpoint", label: "Публичный endpoint", placeholder: "vpn.example.com:51820", required: true }),
+    textField({ id: "client-endpoint", name: "endpoint", label: "Endpoint", placeholder: "vpn.example.com:51820", required: true }),
     textField({ name: "client_routes", label: "Маршруты клиента", placeholder: "10.8.0.0/24", help: "Если пусто, для интерфейса со шлюзом Mihomo используется полный туннель, для остальных — подсети интерфейса." }),
-    textField({ name: "dns", label: "DNS клиента", placeholder: "10.8.0.1" }),
+    textField({ id: "client-dns", name: "dns", label: "DNS клиента", placeholder: "10.8.0.1" }),
   ];
 }
 
@@ -1458,9 +1481,9 @@ function renderPreview(plan, request) {
   client.replaceChildren();
   if (!client.hidden) {
     client.append(element("h3", "", "Клиентский профиль"), detailList([
-      ["Endpoint", request.endpoint],
+      ["Endpoint", plan.client_endpoint || request.endpoint],
       ["Маршруты", values(plan.client_routes).length ? plan.client_routes : "Подсети интерфейса"],
-      ["DNS", request.dns.length ? request.dns : missing],
+      ["DNS", values(plan.client_dns).length ? plan.client_dns : missing],
     ]));
   }
   const hosts = values(plan.hosts).map((host) => {

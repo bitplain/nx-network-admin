@@ -53,10 +53,12 @@ type hostPreview struct {
 }
 
 type draftPlan struct {
-	ID           string        `json:"id"`
-	Summary      string        `json:"summary"`
-	Hosts        []hostPreview `json:"hosts"`
-	ClientRoutes []string      `json:"client_routes,omitempty"`
+	ID             string        `json:"id"`
+	Summary        string        `json:"summary"`
+	Hosts          []hostPreview `json:"hosts"`
+	ClientRoutes   []string      `json:"client_routes,omitempty"`
+	ClientDNS      []string      `json:"client_dns,omitempty"`
+	ClientEndpoint string        `json:"client_endpoint,omitempty"`
 
 	kind    string
 	args    map[string]any
@@ -99,15 +101,27 @@ type wgSnapshot struct {
 }
 
 type gatewaySnapshot struct {
-	Enabled   bool   `json:"enabled"`
-	Interface string `json:"interface"`
+	Enabled    bool   `json:"enabled"`
+	Interface  string `json:"interface"`
+	DNSAddress string `json:"dns_address"`
+	Bootstrap  struct {
+		Endpoint string `json:"endpoint"`
+	} `json:"bootstrap"`
 }
 
-func (c *controller) gatewayClientRoutes(ctx context.Context, targets []string, name string) ([]string, error) {
+type gatewayProfile struct {
+	Routes   []string
+	DNS      []string
+	Endpoint string
+}
+
+func (c *controller) gatewayProfileDefaults(ctx context.Context, targets []string, name string) (gatewayProfile, error) {
+	var defaults gatewayProfile
 	if !strings.HasPrefix(name, "wg-nx") {
-		return nil, nil
+		return defaults, nil
 	}
 	configured, ready := 0, 0
+	var dnsAddress string
 	for _, id := range targets {
 		var state gatewaySnapshot
 		target, _ := c.lookupHost(id)
@@ -115,16 +129,27 @@ func (c *controller) gatewayClientRoutes(ctx context.Context, targets []string, 
 			configured++
 			if state.Enabled {
 				ready++
+				if ready > 1 && dnsAddress != state.DNSAddress {
+					return defaults, errors.New("DNS шлюза различается на участниках пары")
+				}
+				dnsAddress = state.DNSAddress
+				if len(targets) == 1 {
+					defaults.Endpoint = state.Bootstrap.Endpoint
+				}
 			}
 		}
 	}
 	if configured == 0 {
-		return nil, nil
+		return defaults, nil
 	}
 	if ready != len(targets) {
-		return nil, errors.New("Шлюз Mihomo на интерфейсе пока не готов на всех выбранных узлах")
+		return gatewayProfile{}, errors.New("Шлюз Mihomo на интерфейсе пока не готов на всех выбранных узлах")
 	}
-	return []string{"0.0.0.0/0", "::/0"}, nil
+	defaults.Routes = []string{"0.0.0.0/0", "::/0"}
+	if addr, err := netip.ParseAddr(dnsAddress); err == nil && addr.Is4() && !addr.IsUnspecified() {
+		defaults.DNS = []string{addr.String()}
+	}
+	return defaults, nil
 }
 
 func (c *controller) clusterOrder(ctx context.Context, hosts []string, iface string) ([]string, string, string, []string, error) {
@@ -304,13 +329,24 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 		if err != nil {
 			return out, err
 		}
-		if len(p.ClientRoutes) == 0 {
-			p.ClientRoutes, err = c.gatewayClientRoutes(ctx, order, p.Interface)
+		if len(p.ClientRoutes) == 0 || p.Endpoint == "" || len(p.DNS) == 0 {
+			defaults, err := c.gatewayProfileDefaults(ctx, order, p.Interface)
 			if err != nil {
 				return out, err
 			}
+			if len(p.ClientRoutes) == 0 {
+				p.ClientRoutes = defaults.Routes
+			}
+			if p.Endpoint == "" {
+				p.Endpoint = defaults.Endpoint
+			}
+			if len(p.DNS) == 0 {
+				p.DNS = defaults.DNS
+			}
 		}
 		out.ClientRoutes = p.ClientRoutes
+		out.ClientDNS = p.DNS
+		out.ClientEndpoint = p.Endpoint
 		key, err := ecdh.X25519().GenerateKey(rand.Reader)
 		if err != nil {
 			return out, err

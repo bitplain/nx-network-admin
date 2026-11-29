@@ -25,9 +25,10 @@ METHODS = {
     "wg.interface.apply": ({"interface", "addresses", "port", "revision"}, set()),
     "wg.rollback": ({"token"}, set()),
     "gateway.inventory": (set(), set()),
-    "gateway.preview": ({"interface"}, set()),
-    "gateway.apply": ({"interface", "revision"}, {"token"}),
+    "gateway.preview": ({"interface"}, {"dns_mode", "lan_address"}),
+    "gateway.apply": ({"interface", "revision"}, {"token", "dns_mode", "lan_address"}),
     "gateway.rollback": ({"token"}, set()),
+    "bootstrap.apply": ({"deployment"}, {"endpoint"}),
     "mihomo.inventory": (set(), set()),
     "mihomo.install.preview": (set(), set()),
     "mihomo.install.apply": ({"revision"}, set()),
@@ -163,6 +164,12 @@ def observer_status():
 def execute(op, args, rules):
     mutates = op.endswith(".apply") or op.endswith(".rollback")
     subsystem = op.partition(".")[0]
+    if subsystem == "bootstrap":
+        if (os.environ.get("SSH_ORIGINAL_COMMAND") or os.environ.get("SUDO_USER") in ("nx-network-admin", "nx-network-rpc")
+                or rules.get("bootstrap", {}).get("allow_setup") is not True):
+            raise ValueError("Initial gateway setup requires the local root installer")
+        from bootstrap import handle
+        return handle(op, args, rules)
     if subsystem == "cluster":
         cluster = rules.get("cluster", {})
         if not isinstance(cluster, dict):
@@ -189,7 +196,13 @@ def execute(op, args, rules):
         if op != "gateway.inventory" and not write_allowed(rules, "wg"):
             raise ValueError("host policy permits read-only WireGuard operations")
         from gateway import handle
-        return handle(op, args, rules)
+        result = handle(op, args, rules)
+        if op == "gateway.inventory":
+            from bootstrap import public_defaults
+            defaults = public_defaults()
+            if defaults:
+                result["bootstrap"] = defaults
+        return result
     if mutates and not write_allowed(rules, subsystem):
         raise ValueError("host policy permits read-only operations for this subsystem")
     if subsystem == "wg":

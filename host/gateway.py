@@ -10,10 +10,10 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import socket
 import stat
 import subprocess
 import sys
-import tempfile
 
 if __package__:
     from . import cluster, cluster_wg, mihomo, wireguard
@@ -32,6 +32,8 @@ UNIT = "nx-network-wireguard-gateway.service"
 UNIT_DIR = Path("/etc/systemd/system")
 EXECUTABLE = "/usr/local/lib/nx-network-agent/gateway.py"
 RESERVED = "0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 240.0.0.0/4"
+FAKE_IP = ipaddress.IPv4Interface(mihomo.GATEWAY_FAKE_IP_RANGE).network
+PRIVATE_LAN = tuple(ipaddress.IPv4Network(value) for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 
 def _require(condition, message):
@@ -72,9 +74,10 @@ def _load_state():
     if raw is None:
         return None
     state = json.loads(raw)
-    _require(isinstance(state, dict) and set(state) == {
+    fields = {
         "interface", "networks", "public_key", "phase", "token", "revision",
-    },
+    }
+    _require(isinstance(state, dict) and fields <= set(state) <= fields | {"dns"},
              "Invalid WireGuard gateway manifest")
     cluster.validate_token(state["token"])
     cluster_wg.managed_name(state["interface"])
@@ -82,6 +85,8 @@ def _load_state():
              "Invalid WireGuard gateway manifest")
     for cidr in state["networks"]:
         _require(str(ipaddress.IPv4Network(cidr)) == cidr, "Invalid WireGuard gateway network")
+    if "dns" in state:
+        _validate_dns(state["dns"], state["interface"], state["networks"])
     return state
 
 
@@ -137,19 +142,126 @@ def _interface_facts(interface):
     unit = wireguard._unit_info(name)
     _require(unit.get("ActiveState") == "active" and unit.get("UnitFileState") == "enabled",
              "The WireGuard systemd service must be active and enabled")
-    return networks, wireguard._interface_revision(config, live, addresses), profile["public"]
+    return networks, wireguard._interface_revision(config, live, addresses), profile
 
 
-def _nft_script(interface, networks, token):
+def _validate_dns(dns, interface, networks):
+    _require(isinstance(dns, dict) and set(dns) == {"mode", "address", "lan"} and dns["mode"] == "fake-ip",
+             "Invalid WireGuard gateway DNS configuration")
+    server = ipaddress.IPv4Address(dns["address"])
+    wg_networks = [ipaddress.IPv4Network(network) for network in networks]
+    _require(str(server) == dns["address"] and any(server in network for network in wg_networks)
+             and not any(FAKE_IP.overlaps(network) for network in wg_networks),
+             "The WireGuard DNS address conflicts with its tunnel network or the Fake-IP range")
+    lan = dns["lan"]
+    if lan is None:
+        return
+    _require(isinstance(lan, dict) and set(lan) == {"address", "network", "interface"}
+             and isinstance(lan["interface"], str) and cluster.INTERFACE.fullmatch(lan["interface"])
+             and lan["interface"] != interface, "Invalid gateway LAN interface")
+    address = ipaddress.IPv4Address(lan["address"])
+    network = ipaddress.IPv4Network(lan["network"])
+    _require(str(address) == lan["address"] and str(network) == lan["network"]
+             and any(network.subnet_of(private) for private in PRIVATE_LAN)
+             and address in network and address not in (network.network_address, network.broadcast_address)
+             and not any(network.overlaps(wg) for wg in wg_networks),
+             "Gateway LAN DNS requires an independent private IPv4 subnet")
+
+
+def _lan_scope(address):
+    selected = ipaddress.IPv4Address(address)
+    _require(str(selected) == address and any(selected in private for private in PRIVATE_LAN),
+             "Gateway LAN DNS requires a real RFC1918 IPv4 address")
+    matches = []
+    for link in json.loads(_run("ip", "-j", "address", "show").stdout):
+        if link.get("link_type") != "ether" or "UP" not in link.get("flags", []):
+            continue
+        for item in link.get("addr_info", []):
+            if item.get("family") == "inet" and item.get("local") == address:
+                network = ipaddress.IPv4Interface(f'{address}/{item["prefixlen"]}').network
+                matches.append({"address": address, "network": str(network), "interface": link["ifname"]})
+    _require(len(matches) == 1, "The selected LAN address is not configured on one active Ethernet interface")
+    return matches[0]
+
+
+def _fake_ip_available():
+    for table in ("main", "local"):
+        for route in json.loads(_run("ip", "-j", "-4", "route", "show", "table", table).stdout):
+            destination = route.get("dst", "default")
+            if destination != "default" and FAKE_IP.overlaps(ipaddress.IPv4Network(destination)):
+                raise ValueError("An existing IPv4 route conflicts with the WireGuard gateway Fake-IP range")
+
+
+def _planned_dns(args, interface, networks, profile):
+    mode = args.get("dns_mode")
+    lan_address = args.get("lan_address")
+    if mode is None:
+        _require(lan_address is None, "LAN DNS requires Fake-IP DNS to be enabled")
+        return None
+    _require(mode == "fake-ip", "Unsupported WireGuard gateway DNS mode")
+    addresses = map(ipaddress.IPv4Interface, profile["addresses"])
+    server = str(min(addresses, key=lambda value: int(value.ip)).ip)
+    dns = {"mode": mode, "address": server, "lan": None if lan_address is None else _lan_scope(lan_address)}
+    _validate_dns(dns, interface, networks)
+    _fake_ip_available()
+    return dns
+
+
+def _dns_sources(interface, addresses, dns):
+    sources = [(f'iifname "{interface}" ip saddr {{ {addresses} }}', f'ip daddr {dns["address"]}')]
+    lan = dns["lan"]
+    if lan is not None:
+        # The exact local Ethernet address can also be a VIP owned by this node.
+        # Matching the private subnet alone would hijack routed DNS elsewhere.
+        sources.append((f'iifname "{lan["interface"]}" ip saddr {lan["network"]}',
+                        f'ip daddr {lan["network"]} fib daddr type local'))
+    return sources
+
+
+def _lan_fake_source(dns):
+    if dns is None or dns["lan"] is None:
+        return ""
+    lan = dns["lan"]
+    return f'iifname "{lan["interface"]}" ip saddr {lan["network"]} ip daddr {FAKE_IP}'
+
+
+def _dns_chains(interface, addresses, dns):
+    if dns is None:
+        return ""
+    port, server = mihomo.GATEWAY_DNS_PORT, dns["address"]
+    sources = _dns_sources(interface, addresses, dns)
+    nat = "\n".join(f"        {match} {destination} meta l4proto {{ tcp, udp }} th dport 53 "
+                    f"counter dnat ip to {server}:{port}" for match, destination in sources)
+    allowed = "\n".join(f"        {match} ct status dnat counter return" for match, _ in sources)
+    return f"""    chain dns_prerouting {{
+        type nat hook prerouting priority dstnat; policy accept;
+{nat}
+    }}
+    chain dns_input {{
+        type filter hook input priority -150; policy accept;
+        ip daddr {server} meta l4proto {{ tcp, udp }} th dport {port} jump dns_access
+    }}
+    chain dns_access {{
+        iifname "lo" counter return
+{allowed}
+        counter drop
+    }}
+"""
+
+
+def _nft_script(interface, networks, token, dns=None):
     # Values interpolated below are canonical IPv4 CIDRs and a validated WG name
-    # and transaction token. No rules match the LAN, WAN or another WireGuard device.
+    # and transaction token. LAN rules are opt-in and only act on DNS/Fake-IP.
     addresses = ", ".join(networks)
+    lan = _lan_fake_source(dns)
+    lan_redirect = f"        {lan} jump wireguard\n" if lan else ""
+    lan_guard = f"        {lan} counter drop\n" if lan else ""
     return f'''table inet {TABLE} {{
     comment "NX Network Admin {token}"
     chain prerouting {{
         type filter hook prerouting priority -150; policy accept;
         iifname "{interface}" jump wireguard
-    }}
+{lan_redirect}    }}
     chain wireguard {{
         meta nfproto ipv6 counter drop
         ip daddr {{ {RESERVED} }} counter drop
@@ -163,8 +275,8 @@ def _nft_script(interface, networks, token):
         type filter hook forward priority -150; policy accept;
         iifname "{interface}" meta nfproto ipv6 counter drop
         iifname "{interface}" ip daddr != {{ {addresses} }} counter drop
-    }}
-}}
+{lan_guard}    }}
+{_dns_chains(interface, addresses, dns)}}}
 '''
 
 
@@ -232,6 +344,14 @@ def _net_start(state):
     _, profile, networks = _managed_profile(state["interface"])
     _require(state["public_key"] == profile["public"] and state["networks"] == networks,
              "The WireGuard gateway interface changed outside the addon")
+    dns = state.get("dns")
+    if dns is not None:
+        _require(any(str(ipaddress.IPv4Interface(address).ip) == dns["address"] for address in profile["addresses"]),
+                 "The WireGuard gateway DNS address changed outside the addon")
+        if dns["lan"] is not None:
+            _require(_lan_scope(dns["lan"]["address"]) == dns["lan"],
+                     "The WireGuard gateway LAN changed outside the addon")
+        _fake_ip_available()
     table = _current_table()
     _verify_table(table, state)
     route, rule = _routing()
@@ -240,7 +360,7 @@ def _net_start(state):
     if not rule:
         _run(*_rule_command("add"))
     if table is None:
-        _run("nft", "-f", "-", data=_nft_script(state["interface"], state["networks"], state["token"]))
+        _run("nft", "-f", "-", data=_nft_script(state["interface"], state["networks"], state["token"], dns))
         table = _current_table()
         _verify_table(table, state)
         _require(table is not None, "Could not confirm the gateway firewall table")
@@ -260,16 +380,17 @@ def _net_remove(state):
     _hash_path().unlink(missing_ok=True)
 
 
-def _gateway_files(interface):
+def _gateway_files(interface, dns=None):
     # Order the packet guard before WireGuard at boot. If TPROXY cannot intercept
     # (e.g. Mihomo has stopped), the terminal nft rule drops matching traffic.
     wg_unit = f"wg-quick@{interface}.service"
+    network = "Wants=network-online.target\nAfter=network-online.target\n" if dns is not None and dns["lan"] else ""
     return {
         UNIT_DIR / UNIT: f"""[Unit]
 Description=NX Network Admin WireGuard traffic gateway
 Before={wg_unit}
 After=systemd-modules-load.service
-
+{network}
 [Service]
 Type=oneshot
 RemainAfterExit=yes
@@ -285,29 +406,84 @@ After={UNIT}
     }
 
 
-def _healthy():
+def _configured_dns(state):
+    dns = state.get("dns")
+    return None if dns is None else {**dns, "interface": state["interface"]}
+
+
+def _summary(interface, networks, dns):
+    result = {"interface": interface, "networks": networks, "ipv4": "tcp-udp", "ipv6": "blocked"}
+    if dns is not None:
+        result.update(dns_mode=dns["mode"], dns_address=dns["address"], lan_dns=dns["lan"] is not None)
+    return result
+
+
+def _healthy(dns=None):
     settings = mihomo._controller_request(mihomo._managed_controller(), "GET", "/configs")
     if settings.get("tproxy-port") != mihomo.GATEWAY_PORT or settings.get("allow-lan") is not False:
         return False
     pid = _run("systemctl", "show", "-p", "MainPID", "--value", "mihomo.service").stdout.strip()
     if not pid.isdecimal() or pid == "0":
         return False
-    listener = f"127.0.0.1:{mihomo.GATEWAY_PORT}"
-    for protocol in ("t", "u"):
-        rows = _port_bindings(protocol)
-        if not rows or any(address != listener or not re.search(r"\bpid=" + pid + r"[,)]", row)
-                           for address, row in rows):
-            return False
+    listeners = [(mihomo.GATEWAY_PORT, "127.0.0.1")]
+    if dns is not None:
+        listeners.append((mihomo.GATEWAY_DNS_PORT, dns["address"]))
+    for port, host in listeners:
+        for protocol in ("t", "u"):
+            rows = _port_bindings(protocol, port)
+            if not rows or any(address != f"{host}:{port}" or not re.search(r"\bpid=" + pid + r"[,)]", row)
+                               for address, row in rows):
+                return False
     return True
 
 
-def _port_bindings(protocol):
+def _port_bindings(protocol, port):
     rows = []
     for record in _run("ss", "-Hlnp" + protocol).stdout.splitlines():
         fields = record.split()
-        if len(fields) >= 5 and fields[3].rsplit(":", 1)[-1] == str(mihomo.GATEWAY_PORT):
+        if len(fields) >= 5 and fields[3].rsplit(":", 1)[-1] == str(port):
             rows.append((fields[3], record))
     return rows
+
+
+def _dns_port_conflict(binding, dns):
+    address = binding.rsplit(":", 1)[0].strip("[]")
+    if address in {"*", "0.0.0.0", "::", dns["address"]}:
+        return True
+    if dns["lan"] is None:
+        return False
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return ip in ipaddress.IPv4Network(dns["lan"]["network"])
+
+
+def _verify_dns(dns):
+    if dns is None:
+        return
+    endpoint = (dns["address"], mihomo.GATEWAY_DNS_PORT)
+    qname = b"".join(bytes((len(label),)) + label.encode("ascii") for label in mihomo.GATEWAY_DNS_PROBE.split("."))
+    question = secrets.token_bytes(2) + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + qname + b"\x00\x00\x01\x00\x01"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(3)
+            sock.connect(endpoint)
+            sock.sendall(question)
+            udp = sock.recv(4096)
+        with socket.create_connection(endpoint, timeout=3) as sock:
+            sock.sendall(len(question).to_bytes(2, "big") + question)
+            with sock.makefile("rb") as stream:
+                length = int.from_bytes(stream.read(2), "big")
+                _require(12 <= length <= 4096, "The TCP WireGuard DNS probe returned an invalid size")
+                tcp = stream.read(length)
+                _require(len(tcp) == length, "The TCP WireGuard DNS probe returned an incomplete answer")
+    except OSError:
+        raise ValueError("The WireGuard DNS listener did not answer its local TCP and UDP probes") from None
+    for reply in (udp, tcp):
+        _require(len(reply) >= 12 and reply[:2] == question[:2] and reply[2] & 0x80 and not reply[3] & 0x0F
+                 and int.from_bytes(reply[6:8], "big") > 0,
+                 "The WireGuard DNS listener returned an invalid answer")
 
 
 def _plan(args, rules):
@@ -315,38 +491,46 @@ def _plan(args, rules):
     interface = cluster_wg.managed_name(args["interface"])
     _require(_load_state() is None and _read_optional(_hash_path(), private=True) is None,
              "A WireGuard gateway is already configured on this host")
-    networks, interface_revision, _ = _interface_facts(interface)
+    networks, interface_revision, profile = _interface_facts(interface)
+    dns = _planned_dns(args, interface, networks, profile)
     host = mihomo._Host(rules["mihomo"])
     _require(host.managed, "The WireGuard gateway requires addon-managed Mihomo")
     mihomo._validate_managed_installation(mihomo._owned_manifest())
     mihomo._check_subscription_files(host.subscription_state)
-    _require(not any(_read_optional(path) is not None for path in _gateway_files(interface)),
+    _require(not any(_read_optional(path) is not None for path in _gateway_files(interface, dns)),
              "The managed gateway systemd paths are already in use")
-    _require(not any(_port_bindings(protocol) for protocol in ("t", "u")),
+    _require(not any(_port_bindings(protocol, mihomo.GATEWAY_PORT) for protocol in ("t", "u")),
              "The reserved Mihomo transparent proxy port is in use")
+    if dns is not None:
+        _require(not any(_port_bindings(protocol, mihomo.GATEWAY_DNS_PORT) for protocol in ("t", "u")),
+                 "The reserved Mihomo DNS listener port is in use")
+        _require(not any(_dns_port_conflict(bind, dns)
+                         for protocol in ("t", "u") for bind, _ in _port_bindings(protocol, 53)),
+                 "An existing DNS listener already uses the selected gateway address")
     _require(_current_table() is None and _routing() == (False, False),
              "The managed gateway firewall or routing resources are already in use")
-    _run("nft", "-c", "-f", "-", data=_nft_script(interface, networks, "0" * 32))
+    _run("nft", "-c", "-f", "-", data=_nft_script(interface, networks, "0" * 32, dns))
     files = mihomo._subscription_files(host.subscription_state, gateway_enabled=False)
     revision = cluster.data_digest({
         "interface": interface_revision, "networks": networks,
+        "dns": dns,
         "manifest": mihomo._owned_manifest(), "subscriptions": host.subscription_state,
         "provider": mihomo._installed_hash(mihomo.MANAGED_PROVIDER),
         "generated": [hashlib.sha256(data).hexdigest() if data is not None else None for data in files.values()],
     })
-    return {"revision": revision, "summary": {"interface": interface, "networks": networks,
-                                             "ipv4": "tcp-udp", "ipv6": "blocked"}}
+    return {"revision": revision, "summary": _summary(interface, networks, dns)}, dns
 
 
 def _restore(state):
     interface = state["interface"]
-    managed_files = _gateway_files(interface)
+    dns = state.get("dns")
+    managed_files = _gateway_files(interface, dns)
     for path, content in managed_files.items():
         _require(_read_optional(path) in (None, content), "The WireGuard gateway unit changed outside the addon")
     _verify_table(_current_table(), state)
     _routing()
     subscriptions = mihomo._subscription_state()
-    expected = mihomo._subscription_files(subscriptions, gateway_enabled=True)
+    expected = mihomo._subscription_files(subscriptions, gateway_enabled=True, gateway_dns=_configured_dns(state))
     before = mihomo._subscription_files(subscriptions, gateway_enabled=False)
     for path, body in before.items():
         _require(_read_optional(path) in (body, expected[path]), "The Mihomo gateway config changed outside the addon")
@@ -375,9 +559,8 @@ def _apply(args, rules):
                  and args["revision"] == current["revision"] and current["phase"] == "applied"
                  and _inventory(rules)["enabled"], "A WireGuard gateway already needs to be verified or rolled back")
         return {"token": current["token"], "revision": current["revision"],
-                "summary": {"interface": current["interface"], "networks": current["networks"],
-                            "ipv4": "tcp-udp", "ipv6": "blocked"}}
-    plan = _plan(args, rules)
+                "summary": _summary(current["interface"], current["networks"], current.get("dns"))}
+    plan, dns = _plan(args, rules)
     _require(args["revision"] == plan["revision"], "WireGuard gateway preview is stale")
     token = args.get("token", secrets.token_hex(16))
     cluster.validate_token(token)
@@ -385,29 +568,26 @@ def _apply(args, rules):
     _, profile, _ = _managed_profile(interface)
     state = {"interface": interface, "networks": plan["summary"]["networks"],
              "public_key": profile["public"], "phase": "preparing", "token": token, "revision": plan["revision"]}
+    if dns is not None:
+        state["dns"] = dns
+    gateway_dns = _configured_dns(state)
     subscriptions = mihomo._subscription_state()
-    generated = mihomo._subscription_files(subscriptions, gateway_enabled=True)
-    with tempfile.TemporaryDirectory(prefix="gateway-validate-", dir=mihomo.STATE_DIR) as private:
-        temporary = Path(private)
-        managed = temporary / "gateway.json"
-        managed.write_bytes(generated[mihomo._subscription_active_config()])
-        # A loaded subscription references systemd's credential path. The usual
-        # candidate validator binds a private equivalent without exposing URLs.
-        if subscriptions["subscriptions"]:
-            mihomo._validate_subscription_candidate(subscriptions, gateway_enabled=True)
-        else:
-            mihomo._validate_config(mihomo.MANAGED_BINARY, managed, temporary)
+    generated = mihomo._subscription_files(subscriptions, gateway_enabled=True, gateway_dns=gateway_dns)
+    # The existing candidate validator allowlists the managed rule-provider
+    # directory and substitutes private copies for any subscription credentials.
+    mihomo._validate_subscription_candidate(subscriptions, gateway_enabled=True, gateway_dns=gateway_dns)
     _save_state(state)
     try:
-        for path, content in _gateway_files(interface).items():
+        for path, content in _gateway_files(interface, dns).items():
             mihomo._set_subscription_file(path, content)
         _run("systemctl", "daemon-reload")
         _run("systemctl", "enable", "--now", UNIT)
         for path, content in generated.items():
             mihomo._set_subscription_file(path, content)
         mihomo._reload_subscriptions(subscriptions)
-        _require(_healthy() and _routing() == (True, True) and _current_table() is not None,
+        _require(_healthy(dns) and _routing() == (True, True) and _current_table() is not None,
                  "Could not verify the transparent WireGuard gateway")
+        _verify_dns(dns)
         _save_state({**state, "phase": "applied"})
     except (OSError, ValueError) as error:
         try:
@@ -434,12 +614,15 @@ def _inventory(rules):
     if state is None:
         return result
     result["interface"] = state["interface"]
+    dns = state.get("dns")
+    if dns is not None:
+        result.update(dns_mode=dns["mode"], dns_address=dns["address"], lan_dns=dns["lan"] is not None)
     result["status"] = "degraded"
     try:
         content = _current_table()
         if content is not None:
             _verify_table(content, state)
-            if state["phase"] == "applied" and _healthy() and _routing() == (True, True):
+            if state["phase"] == "applied" and _healthy(dns) and _routing() == (True, True):
                 result.update(enabled=True, status="active")
     except (OSError, ValueError):
         pass
@@ -450,7 +633,7 @@ def handle(op, args, rules):
     if op == "gateway.inventory":
         return _inventory(rules)
     if op == "gateway.preview":
-        return _plan(args, rules)
+        return _plan(args, rules)[0]
     _require(_write_allowed(rules), "Host policy does not allow updating a managed WireGuard gateway")
     with mihomo._locked():
         if op == "gateway.apply":

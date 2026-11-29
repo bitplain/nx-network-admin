@@ -322,7 +322,7 @@ func hashPassword() error {
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "version" {
-		fmt.Println("0.1.5")
+		fmt.Println("0.1.6")
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "vip-gateway" {

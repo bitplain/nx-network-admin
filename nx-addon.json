@@ -1,8 +1,8 @@
 {
   "api": 1,
   "description": {
-    "en": "Route WireGuard clients through Mihomo and deploy a two-node cluster with one admin VIP.",
-    "ru": "Маршрутизация клиентов WireGuard через Mihomo и развёртывание пары с общим VIP админки."
+    "en": "Set up a WireGuard and Mihomo gateway with Fake-IP DNS and add a reserve when needed.",
+    "ru": "Автонастройка WireGuard и Mihomo с DNS Fake-IP и подключением резервного узла."
   },
   "docs": "https://github.com/bitplain/nx-network-admin#readme",
   "events": [
@@ -73,6 +73,36 @@
         },
         "required": true,
         "type": "password"
+      },
+      {
+        "choices": [
+          "auto",
+          "router",
+          "public"
+        ],
+        "default": "auto",
+        "help": {
+          "en": "Used on a clean node. Auto detects a directly assigned public IPv4. Choose public for a VPS behind cloud NAT and supply its WireGuard endpoint.",
+          "ru": "Для чистого узла. Авто распознаёт публичный IPv4 на узле. Для VPS за облачным NAT выберите public и укажите endpoint WireGuard."
+        },
+        "key": "deployment",
+        "label": {
+          "en": "Gateway network type",
+          "ru": "Тип сети шлюза"
+        },
+        "type": "choice"
+      },
+      {
+        "help": {
+          "en": "A domain or IPv4, optionally with the external UDP port. Leave empty to use the node's address.",
+          "ru": "Домен или IPv4. Через двоеточие можно указать внешний UDP-порт. Пустое поле использует адрес узла."
+        },
+        "key": "wg_endpoint",
+        "label": {
+          "en": "WireGuard endpoint (optional)",
+          "ru": "Endpoint WireGuard (необязательно)"
+        },
+        "type": "string"
       }
     ]
   },
@@ -83,9 +113,9 @@
     "panel": "\u003e=0.2.1"
   },
   "setup": "/nx/setup",
-  "signature": "1EHuEUR0+3ugVdOXWQYH+DsnUV5jOCdRUUIGeJEoeJVv/iBZenQ6xmEho1gTzTuPRN72ERnMKuh7gamC/Bs1Cg==",
+  "signature": "i9yn3OZuv7HZahg0J1El7syFIrGqXfFrAgYcrVnkg7VB7wTgCigOdfIaqJaYMt97vxZJsVWBbHZngcBQs+p5DQ==",
   "slug": "nx-network-admin",
   "ui": "/",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "webhook": "/nx/events"
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -107,5 +108,78 @@ func TestClusterCannotCopyOrInstallAdminDuringAdoption(t *testing.T) {
 	input.CopyMihomo, input.AdminVIP = false, true
 	if input.validate() == nil {
 		t.Fatal("adopted live node accepted dual admin install")
+	}
+}
+
+func TestClusterGatewayDNSReplicationKeepsLegacyAndBindsStandbyAddress(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		dnsMode     string
+		lan         bool
+		wrongDNS    bool
+		wantOptions map[string]any
+	}{
+		{name: "legacy", wantOptions: map[string]any{}},
+		{name: "public", dnsMode: "public", wantOptions: map[string]any{}},
+		{name: "wireguard-only", dnsMode: "fake-ip", wantOptions: map[string]any{"dns_mode": "fake-ip"}},
+		{name: "lan", dnsMode: "fake-ip", lan: true, wantOptions: map[string]any{"dns_mode": "fake-ip", "lan_address": "192.168.2.12"}},
+		{name: "changed-client-dns", dnsMode: "fake-ip", wrongDNS: true, wantOptions: map[string]any{"dns_mode": "fake-ip"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			input := testClusterInput(t, "create")
+			const profileDNS = "10.77.0.1"
+			var operations []string
+			var controller *controller
+			controller = testController(t, func(_ context.Context, node host, op string, args map[string]any, dest any) error {
+				operations = append(operations, node.ID+":"+op)
+				switch op {
+				case "gateway.inventory":
+					state := map[string]any{"enabled": true, "interface": input.Interface, "status": "active", "lan_dns": tt.lan}
+					if tt.dnsMode != "" {
+						state["dns_mode"] = tt.dnsMode
+					}
+					if tt.dnsMode == "fake-ip" {
+						state["dns_address"] = profileDNS
+						if tt.wrongDNS && node.ID == "b" {
+							state["dns_address"] = "10.77.0.3"
+						}
+					}
+					return mockJSON(dest, state)
+				case "gateway.preview", "gateway.apply":
+					want := maps.Clone(tt.wantOptions)
+					want["interface"] = input.Interface
+					if op == "gateway.apply" {
+						token, _ := args["token"].(string)
+						row, ok := controller.journal.get("test-gateway")
+						if !ok || len(row.Receipts) != 1 || row.Receipts[0].Token != "gateway:"+token || token == "" {
+							t.Fatal("gateway changed before rollback receipt was persisted")
+						}
+						want["revision"], want["token"] = "expected-revision", token
+					}
+					if node.ID != "b" || !maps.Equal(args, want) {
+						t.Fatalf("%s received %v, want %v on standby", op, args, want)
+					}
+					return mockJSON(dest, map[string]any{"revision": "expected-revision", "token": args["token"]})
+				default:
+					t.Fatalf("unexpected RPC %s", op)
+					return nil
+				}
+			})
+			gateway, err := controller.clusterGateway(context.Background(), controller.hosts["a"], input.Interface)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.dnsMode == "" && gateway.DNSMode != "public" {
+				t.Fatal("missing source DNS mode did not preserve public behavior")
+			}
+			row := job{jobView: jobView{ID: "test-gateway"}}
+			err = controller.cloneClusterGateway(context.Background(), controller.hosts["b"], input, gateway, &row)
+			if (err != nil) != tt.wrongDNS {
+				t.Fatalf("unexpected DNS confirmation result: %v", err)
+			}
+			if want := []string{"a:gateway.inventory", "b:gateway.preview", "b:gateway.apply", "b:gateway.inventory"}; !slices.Equal(operations, want) {
+				t.Fatalf("unexpected gateway phases %v, want %v", operations, want)
+			}
+		})
 	}
 }

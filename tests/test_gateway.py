@@ -1,5 +1,7 @@
 from contextlib import nullcontext
 import json
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -8,6 +10,94 @@ from host import gateway, mihomo
 
 
 class GatewayTests(unittest.TestCase):
+    def test_dns_config_is_bound_to_wireguard_ipv4_and_selective(self):
+        state = mihomo._empty_subscriptions()
+        dns = {"mode": "fake-ip", "address": "10.77.4.1", "interface": "wg-nx-lab", "lan": None}
+        files = mihomo._subscription_files(state, gateway_enabled=True, gateway_dns=dns)
+        config = json.loads(files[mihomo._subscription_active_config()])
+        dns_config = config["dns"]
+        self.assertEqual(dns_config["listen"], "10.77.4.1:17853")
+        self.assertFalse(dns_config["ipv6"])
+        self.assertEqual(dns_config["fake-ip-range"], "198.18.0.1/16")
+        self.assertEqual(dns_config["fake-ip-filter-mode"], "rule")
+        self.assertEqual(dns_config["fake-ip-filter"], ["RULE-SET,nx-network-admin,fake-ip", "MATCH,real-ip"])
+        self.assertEqual(dns_config["nameserver"], ["https://1.1.1.1/dns-query"])
+        unit = files[mihomo._subscription_dropin()].decode()
+        self.assertIn("After=wg-quick@wg-nx-lab.service", unit)
+        self.assertNotIn("RuntimeDirectoryPreserve", unit)
+        public = json.loads(mihomo._subscription_config(state, mihomo.SUBSCRIPTION_CREDENTIALS, gateway_enabled=True))
+        self.assertNotIn("dns", public)
+
+    def test_optional_lan_rules_limit_dns_by_address_and_tproxy_by_fake_pool(self):
+        dns = {
+            "mode": "fake-ip", "address": "10.77.4.1",
+            "lan": {"interface": "lan0", "address": "192.168.9.1", "network": "192.168.9.0/24"},
+        }
+        gateway._validate_dns(dns, "wg-nx-lab", ["10.77.4.0/24"])
+        rule = gateway._nft_script("wg-nx-lab", ["10.77.4.0/24"], "a" * 32, dns)
+        self.assertIn('iifname "lan0" ip saddr 192.168.9.0/24 ip daddr 198.18.0.0/16 jump wireguard', rule)
+        self.assertIn('iifname "lan0" ip saddr 192.168.9.0/24 ip daddr 198.18.0.0/16 counter drop', rule)
+        self.assertIn('iifname "lan0" ip saddr 192.168.9.0/24 ip daddr 192.168.9.0/24 fib daddr type local '
+                      'meta l4proto { tcp, udp } th dport 53 counter dnat ip to 10.77.4.1:17853', rule)
+        self.assertIn('iifname "wg-nx-lab" ip saddr { 10.77.4.0/24 } ip daddr 10.77.4.1 '
+                      'meta l4proto { tcp, udp } th dport 53 counter dnat ip to 10.77.4.1:17853', rule)
+        self.assertRegex(rule, r'ip daddr 10\.77\.4\.1 meta l4proto \{ tcp, udp \} th dport 17853 jump dns_access')
+        self.assertRegex(rule, r'iifname "lan0" ip saddr 192\.168\.9\.0/24 ct status dnat counter return\n +counter drop')
+        no_lan = gateway._nft_script("wg-nx-lab", ["10.77.4.0/24"], "a" * 32, {**dns, "lan": None})
+        self.assertIn("10.77.4.1:17853", no_lan)
+        self.assertNotIn("lan0", no_lan)
+        self.assertTrue(gateway._dns_port_conflict("192.168.9.2:53", dns))
+        self.assertTrue(gateway._dns_port_conflict("[::]:53", dns))
+        self.assertFalse(gateway._dns_port_conflict("127.0.0.53:53", dns))
+        self.assertFalse(gateway._dns_port_conflict("192.168.9.2:53", {**dns, "lan": None}))
+
+    def test_lan_dns_cannot_use_public_or_overlapping_network(self):
+        dns = {"mode": "fake-ip", "address": "10.77.4.1",
+               "lan": {"interface": "lan0", "address": "203.0.113.1", "network": "203.0.113.0/24"}}
+        with self.assertRaisesRegex(ValueError, "independent private IPv4 subnet"):
+            gateway._validate_dns(dns, "wg-nx-lab", ["10.77.4.0/24"])
+        dns["lan"]["address"] = "10.77.4.5"
+        dns["lan"]["network"] = "10.77.4.0/24"
+        with self.assertRaisesRegex(ValueError, "independent private IPv4 subnet"):
+            gateway._validate_dns(dns, "wg-nx-lab", ["10.77.4.0/24"])
+        with patch.object(gateway, "_run", return_value=SimpleNamespace(stdout='[{"dst":"198.18.50.0/24"}]')):
+            with self.assertRaisesRegex(ValueError, "existing IPv4 route"):
+                gateway._fake_ip_available()
+
+    def test_gateway_requires_explicit_fake_ip_mode_for_lan_dns(self):
+        profile = {"addresses": ["10.77.4.1/24"]}
+        args = {"interface": "wg-nx-lab", "lan_address": "192.168.9.1"}
+        with self.assertRaisesRegex(ValueError, "LAN DNS requires Fake-IP"):
+            gateway._planned_dns(args, "wg-nx-lab", ["10.77.4.0/24"], profile)
+        with patch.object(gateway, "_fake_ip_available"):
+            dns = gateway._planned_dns({"interface": "wg-nx-lab", "dns_mode": "fake-ip"},
+                                       "wg-nx-lab", ["10.77.4.0/24"], profile)
+        self.assertEqual(dns, {"mode": "fake-ip", "address": "10.77.4.1", "lan": None})
+
+    def test_lan_scope_reads_link_type_from_full_address_inventory(self):
+        links = [
+            {"ifname": "wg-nx-lab", "link_type": "none", "flags": ["UP"],
+             "addr_info": [{"family": "inet", "local": "10.77.4.1", "prefixlen": 24}]},
+            {"ifname": "eth1", "link_type": "ether", "flags": ["UP", "LOWER_UP"],
+             "addr_info": [{"family": "inet", "local": "192.168.9.1", "prefixlen": 24}]},
+        ]
+        with patch.object(gateway, "_run", return_value=SimpleNamespace(stdout=json.dumps(links))) as run:
+            self.assertEqual(gateway._lan_scope("192.168.9.1"),
+                             {"interface": "eth1", "address": "192.168.9.1", "network": "192.168.9.0/24"})
+            run.assert_called_once_with("ip", "-j", "address", "show")
+
+    def test_empty_subscription_gateway_validation_preserves_safe_provider_path(self):
+        state = mihomo._empty_subscriptions()
+        dns = {"mode": "fake-ip", "address": "10.77.4.1", "interface": "wg-nx-lab", "lan": None}
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(mihomo, "STATE_DIR", Path(directory).resolve()), \
+                    patch.object(mihomo, "_open", return_value=nullcontext()), \
+                    patch.object(mihomo, "_command", return_value=SimpleNamespace(returncode=0)) as run:
+                mihomo._validate_subscription_candidate(state, gateway_enabled=True, gateway_dns=dns)
+                args, kwargs = run.call_args
+                self.assertEqual(args[0][1], "-t")
+                self.assertEqual(kwargs["env"]["SAFE_PATHS"], str(mihomo.MANAGED_CONFIG.parent))
+
     def test_packet_capture_is_scoped_and_fails_closed(self):
         rule = gateway._nft_script("wg-nx-lab", ["10.77.4.0/24"], "a" * 32)
         self.assertIn('iifname "wg-nx-lab" jump wireguard', rule)

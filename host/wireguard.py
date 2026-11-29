@@ -514,10 +514,10 @@ def _store_state(path, state):
     _write_file(path / "state.json", json.dumps(state, sort_keys=True).encode())
 
 
-def _record(state, before=None):
+def _record(state, before=None, *, token=None):
     STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     _private_dir(STATE_DIR)
-    path = _state_path(secrets.token_hex(16))
+    path = _state_path(secrets.token_hex(16) if token is None else token)
     path.mkdir(mode=0o700)
     if before is not None:
         _write_file(path / "before.conf", before, exclusive=True)
@@ -680,7 +680,7 @@ def _apply_peer(summary, config, live):
     return {"token": path.name, "summary": summary, "revision": revision}
 
 
-def _apply_interface(summary):
+def _apply_interface(summary, *, token=None):
     name, addresses, port = summary["interface"], summary["addresses"], summary["port"]
     private_key = _key(_run("wg", "genkey"))
     public_key = _key(_run("wg", "pubkey", input_data=private_key + "\n"))
@@ -693,7 +693,7 @@ def _apply_interface(summary):
     }
     CONFIG_DIR.mkdir(mode=0o700, exist_ok=True)
     _check_config_dir()
-    path = _record(state)
+    path = _record(state, token=token)
     target = CONFIG_DIR / f"{name}.conf"
     try:
         _write_file(target, installed, exclusive=True)

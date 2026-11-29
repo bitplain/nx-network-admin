@@ -80,7 +80,7 @@ type clusterDraft struct {
 	Expected [2]string
 	Clone    bool
 	Mihomo   clusterMihomoFacts
-	Gateway  bool
+	Gateway  clusterGatewayFacts
 }
 
 type clusterView struct {
@@ -336,7 +336,7 @@ func (c *controller) previewCluster(ctx context.Context, input clusterInput) (cl
 		return clusterPreview{}, err
 	}
 	var mihomo clusterMihomoFacts
-	var gateway bool
+	var gateway clusterGatewayFacts
 	if input.CopyMihomo {
 		mihomo, gateway, err = c.clusterProfile(ctx, local, input.Interface)
 		if err != nil {
@@ -347,7 +347,7 @@ func (c *controller) previewCluster(ctx context.Context, input clusterInput) (cl
 		if err != nil {
 			return clusterPreview{}, err
 		}
-		if configured {
+		if configured.Enabled {
 			return clusterPreview{}, errors.New("Для маршрута WireGuard через Mihomo включите перенос профиля Mihomo")
 		}
 	}
@@ -372,8 +372,14 @@ func (c *controller) previewCluster(ctx context.Context, input clusterInput) (cl
 		if input.CopyMihomo {
 			view.Steps = append(view.Steps, fmt.Sprintf("Перенести на резерв подписки Mihomo (%d), правила (%d) и режим маршрутизации", mihomo.Subscriptions, mihomo.Rules))
 		}
-		if gateway {
+		if gateway.Enabled {
 			view.Steps = append(view.Steps, "Настроить на резерве маршрут WireGuard через Mihomo")
+			if gateway.DNSMode == "fake-ip" {
+				view.Steps = append(view.Steps, "Включить DNS в режиме Fake-IP на резерве")
+				if gateway.LANDNS {
+					view.Steps = append(view.Steps, "Подключить LAN-резолвер по реальному адресу резервного узла")
+				}
+			}
 		}
 		view.Steps = append(view.Steps, "Проверить и подготовить Keepalived на обеих машинах", "Запустить основной узел, затем резервный и подтвердить владельца VIP")
 		if input.AdminVIP {
@@ -439,7 +445,7 @@ func (c *controller) applyCluster(id string) (clusterView, error) {
 		if err != nil {
 			return clusterView{}, err
 		}
-		if configured {
+		if configured.Enabled {
 			return clusterView{}, errors.New("Маршрут WireGuard через Mihomo изменился после предпросмотра")
 		}
 	}
@@ -477,7 +483,7 @@ func (c *controller) enrollCluster(ctx context.Context, plan *clusterDraft, row 
 	view := clusterView{}
 	current := clusterEnrollment{Cluster: input, LocalID: plan.Local.ID}
 	var err error
-	current.Remote, err = enrollStandby(ctx, c.cfg.StateDir, input, plan.Signer, plan.Gateway)
+	current.Remote, err = enrollStandby(ctx, c.cfg.StateDir, input, plan.Signer, plan.Gateway.Enabled)
 	if err != nil {
 		return current, view, err
 	}
@@ -514,8 +520,8 @@ func (c *controller) enrollCluster(ctx context.Context, plan *clusterDraft, row 
 				return current, view, err
 			}
 		}
-		if plan.Gateway {
-			if err := c.cloneClusterGateway(ctx, targets[1], input.Interface, row); err != nil {
+		if plan.Gateway.Enabled {
+			if err := c.cloneClusterGateway(ctx, targets[1], input, plan.Gateway, row); err != nil {
 				return current, view, err
 			}
 		}

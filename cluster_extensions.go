@@ -37,34 +37,51 @@ type clusterMihomoFacts struct {
 	Route         string `json:"route"`
 }
 
-func (c *controller) clusterProfile(ctx context.Context, local host, iface string) (clusterMihomoFacts, bool, error) {
+type clusterGatewayFacts struct {
+	Enabled    bool   `json:"enabled"`
+	Interface  string `json:"interface"`
+	Status     string `json:"status"`
+	DNSMode    string `json:"dns_mode"`
+	DNSAddress string `json:"dns_address"`
+	LANDNS     bool   `json:"lan_dns"`
+}
+
+func (c *controller) clusterProfile(ctx context.Context, local host, iface string) (clusterMihomoFacts, clusterGatewayFacts, error) {
 	var facts clusterMihomoFacts
 	if err := c.rpc(ctx, local, "cluster.mihomo.inspect", nil, &facts); err != nil {
-		return facts, false, err
+		return facts, clusterGatewayFacts{}, err
 	}
 	if !facts.SourceReady || len(facts.Revision) != 64 || facts.Rules < 0 || facts.Subscriptions < 0 {
-		return facts, false, errors.New("Для переноса нужен рабочий Mihomo, установленный аддоном")
+		return facts, clusterGatewayFacts{}, errors.New("Для переноса нужен рабочий Mihomo, установленный аддоном")
 	}
 	transferGateway, err := c.clusterGateway(ctx, local, iface)
 	return facts, transferGateway, err
 }
 
-func (c *controller) clusterGateway(ctx context.Context, local host, iface string) (bool, error) {
-	var gateway struct {
-		Enabled   bool   `json:"enabled"`
-		Interface string `json:"interface"`
-		Status    string `json:"status"`
-	}
+func (c *controller) clusterGateway(ctx context.Context, local host, iface string) (clusterGatewayFacts, error) {
+	var gateway clusterGatewayFacts
 	if err := c.rpc(ctx, local, "gateway.inventory", nil, &gateway); err != nil {
-		return false, err
+		return clusterGatewayFacts{}, err
 	}
 	if gateway.Interface != iface {
-		return false, nil
+		return clusterGatewayFacts{}, nil
 	}
 	if !gateway.Enabled || gateway.Status != "active" {
-		return false, errors.New("Перед переносом проверьте работающий маршрут WireGuard через Mihomo")
+		return clusterGatewayFacts{}, errors.New("Перед переносом проверьте работающий маршрут WireGuard через Mihomo")
 	}
-	return true, nil
+	if gateway.DNSMode == "" {
+		gateway.DNSMode = "public"
+	}
+	if gateway.DNSMode != "fake-ip" && (gateway.DNSMode != "public" || gateway.LANDNS) {
+		return clusterGatewayFacts{}, errors.New("Шлюз сообщил неподдерживаемый режим DNS")
+	}
+	if gateway.DNSMode == "fake-ip" {
+		address, err := netip.ParseAddr(gateway.DNSAddress)
+		if err != nil || !address.Is4() || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() {
+			return clusterGatewayFacts{}, errors.New("Шлюз не подтвердил IPv4-адрес Fake-IP DNS для клиентов WireGuard")
+		}
+	}
+	return gateway, nil
 }
 
 func (c *controller) clusterReceipt(row *job, h host, operation, token string) error {
@@ -110,11 +127,18 @@ func (c *controller) cloneClusterMihomo(ctx context.Context, targets [2]host, ex
 	return nil
 }
 
-func (c *controller) cloneClusterGateway(ctx context.Context, standby host, iface string, row *job) error {
+func (c *controller) cloneClusterGateway(ctx context.Context, standby host, input clusterInput, gateway clusterGatewayFacts, row *job) error {
+	args := map[string]any{"interface": input.Interface}
+	if gateway.DNSMode == "fake-ip" {
+		args["dns_mode"] = gateway.DNSMode
+		if gateway.LANDNS {
+			args["lan_address"] = input.Address
+		}
+	}
 	var preview struct {
 		Revision string `json:"revision"`
 	}
-	if err := c.rpc(ctx, standby, "gateway.preview", map[string]any{"interface": iface}, &preview); err != nil {
+	if err := c.rpc(ctx, standby, "gateway.preview", args, &preview); err != nil {
 		return err
 	}
 	token := clusterToken()
@@ -124,13 +148,22 @@ func (c *controller) cloneClusterGateway(ctx context.Context, standby host, ifac
 	var result struct {
 		Token string `json:"token"`
 	}
-	if err := c.rpc(ctx, standby, "gateway.apply", map[string]any{
-		"interface": iface, "revision": preview.Revision, "token": token,
-	}, &result); err != nil {
+	args["revision"], args["token"] = preview.Revision, token
+	if err := c.rpc(ctx, standby, "gateway.apply", args, &result); err != nil {
 		return err
 	}
 	if result.Token != token {
 		return errRPC
+	}
+	actual, err := c.clusterGateway(ctx, standby, input.Interface)
+	if err != nil {
+		return err
+	}
+	if !actual.Enabled || actual.DNSMode != gateway.DNSMode || actual.LANDNS != gateway.LANDNS {
+		return errors.New("Резерв не подтвердил ожидаемый режим DNS шлюза")
+	}
+	if gateway.DNSMode == "fake-ip" && actual.DNSAddress != gateway.DNSAddress {
+		return errors.New("На резерве изменился адрес DNS для выданных профилей WireGuard")
 	}
 	return nil
 }

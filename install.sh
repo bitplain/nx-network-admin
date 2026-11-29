@@ -115,6 +115,7 @@ LOCAL_SUDO_CONTENTS = b'nx-network-admin ALL=(root) NOPASSWD: /usr/local/sbin/nx
 HOST_POLICY = Path("/etc/nx-network-agent/policy.json")
 HOST_MODULE_DIR = Path("/usr/local/lib/nx-network-agent")
 MIHOMO_OWNER = Path("/var/lib/nx-network-agent/mihomo/installation.json")
+BOOTSTRAP_STATE = MIHOMO_OWNER.parent.parent / "bootstrap-gateway.json"
 MIHOMO_CONFIG = Path("/etc/mihomo/config.yaml")
 MIHOMO_SECRET = MIHOMO_CONFIG.with_name("controller-secret")
 MIHOMO_PROVIDER = MIHOMO_CONFIG.parent / "rules/nx-network-admin.yaml"
@@ -143,6 +144,7 @@ OPTIONAL_LIMITS = {
     "host/cluster.py": 128 * 1024,
     "host/cluster_wg.py": 128 * 1024,
     "host/gateway.py": 256 * 1024,
+    "host/bootstrap.py": 128 * 1024,
     "host/cluster_mihomo.py": 256 * 1024,
     "host/cluster_ha.py": 256 * 1024,
     "host/subscriptions.py": 256 * 1024,
@@ -172,7 +174,7 @@ def parse_arguments():
         argv = [os.fsdecode(value) for value in options.read().split(b"\0")[:-1]]
     parser = InstallArgumentParser(prog="install.sh", allow_abbrev=False)
     parser.add_argument("--method", choices=("script",), default="script")
-    parser.add_argument("--version", metavar="TAG", help="release tag, such as v0.1.5")
+    parser.add_argument("--version", metavar="TAG", help="release tag, such as v0.1.6")
     parser.add_argument("--binary-file", metavar="ARCHIVE", help="install a local release archive")
     parser.add_argument("--sha256", metavar="DIGEST", help="trusted SHA-256 of the release archive")
     parser.add_argument("--opt", action="append", default=[], metavar="KEY=VALUE", help="NX wizard option")
@@ -184,6 +186,8 @@ def parse_arguments():
     parser.add_argument("--key", type=Path)
     parser.add_argument("--controller-only", action="store_true")
     parser.add_argument("--read-only", action="store_true", help="disable administrative changes in the controller")
+    parser.add_argument("--deployment", choices=("auto", "router", "public"), default="auto")
+    parser.add_argument("--wg-endpoint", metavar="HOST[:UDP_PORT]")
     parser.add_argument("--skip-mihomo", action="store_true")
     parser.add_argument("--uninstall", action="store_true")
     parser.add_argument("--purge", action="store_true", help="also delete the controller's configuration and state")
@@ -191,14 +195,14 @@ def parse_arguments():
     if args.purge and not args.uninstall:
         raise InstallError("--purge requires --uninstall")
     if args.version is not None and not TAG.fullmatch(args.version):
-        raise InstallError("Use a release tag such as v0.1.5")
+        raise InstallError("Use a release tag such as v0.1.6")
     if args.sha256 is not None and not DIGEST.fullmatch(args.sha256):
         raise InstallError("Expected a 64-character SHA-256 digest")
     if args.binary_file and not args.sha256:
         raise InstallError("--binary-file requires --sha256")
     if bool(args.certificate) != bool(args.key):
         raise InstallError("Provide both --certificate and --key")
-    valid_options = {"https", "port", "public_url", "listen_address", "admin_password"}
+    valid_options = {"https", "port", "public_url", "listen_address", "admin_password", "deployment", "wg_endpoint"}
     answers = {}
     for option in args.opt:
         name, sep, value = option.partition("=")
@@ -208,6 +212,10 @@ def parse_arguments():
     if answers.get("https", "self-signed") != "self-signed":
         raise InstallError("The NX wizard supports self-signed HTTPS for this addon")
     args.opt = answers
+    args.deployment = answers.get("deployment") or args.deployment
+    args.wg_endpoint = answers.get("wg_endpoint") or args.wg_endpoint
+    if args.deployment not in ("auto", "router", "public"):
+        raise InstallError("Choose auto, router or public deployment")
     if args.panel_url:
         parse_origin(args.panel_url, ("http", "https"))
     if args.claim_code and not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", args.claim_code):
@@ -515,18 +523,20 @@ def make_certificate(args, stage, san):
     return certificate.read_bytes(), key.read_bytes()
 
 
-def install_mihomo():
-    def call(op, args):
-        request = json.dumps({"version": 1, "op": op, "args": args})
-        result = run("/usr/local/sbin/nx-network-agent", input=request, text=True, stdout=subprocess.PIPE)
-        reply = json.loads(result.stdout)
-        if reply.get("ok") is not True:
-            raise InstallError(reply.get("error", "Mihomo installation failed"))
-        return reply["result"]
+def host_request(op, args):
+    request = json.dumps({"version": 1, "op": op, "args": args})
+    result = run("/usr/local/sbin/nx-network-agent", input=request, text=True, stdout=subprocess.PIPE)
+    reply = json.loads(result.stdout)
+    if reply.get("ok") is not True:
+        raise InstallError(reply.get("error", "Host setup failed"))
+    return reply["result"]
 
-    preview = call("mihomo.install.preview", {})
-    call("mihomo.install.apply", {"revision": preview["revision"]})
+
+def install_mihomo():
+    preview = host_request("mihomo.install.preview", {})
+    reply = host_request("mihomo.install.apply", {"revision": preview["revision"]})
     print("Mihomo installation confirmed.", flush=True)
+    return reply["token"]
 
 
 def health(config, tls_name):
@@ -786,6 +796,8 @@ def prepare_local_policy(preflight, package, stage, *, read_only=False):
             policy["wg"]["allow_new_interfaces"] = True
         if (package / "host/gateway.py").is_file():
             policy["wg"]["allow_gateway"] = True
+        if (package / "host/bootstrap.py").is_file():
+            policy["bootstrap"] = {"allow_setup": True}
     path = stage / "host-policy.json"
     path.write_text(json.dumps(policy, indent=2) + "\n")
     return path, policy
@@ -801,6 +813,13 @@ def should_install_mihomo(args, mode, policy):
     return config.get("allow_install") is True and not config.keys() & {
         "binary", "config", "home", "controller", "providers",
     }
+
+
+def bootstrap_pending():
+    if not present(BOOTSTRAP_STATE):
+        return False
+    state = json.loads(inspect_file(BOOTSTRAP_STATE, 32768, private=True, contents=True))
+    return state.get("phase") == "preparing"
 
 
 def remove_controller(purge):
@@ -844,6 +863,7 @@ def install_controller(args, stage, package, preflight):
     trusted_directory(CONFIG_DIR, 0)
     binary = verify_package(package, args.version)
     provision_mihomo = False
+    resume_bootstrap = False
     helper_options = []
     if preflight is not None:
         policy_file, policy = prepare_local_policy(preflight, package, stage, read_only=args.read_only)
@@ -854,6 +874,9 @@ def install_controller(args, stage, package, preflight):
         if (package / "host/gateway.py").is_file() and preflight[0] == "fresh" and policy.get("wg", {}).get("allow_gateway") is True:
             helper_options.append("--gateway-dependencies")
         provision_mihomo = should_install_mihomo(args, preflight[0], policy)
+        if (preflight[0] == "addon-managed" and not args.read_only and not args.skip_mihomo
+                and policy.get("bootstrap", {}).get("allow_setup") is True):
+            resume_bootstrap = bootstrap_pending()
         print(f"Local Mihomo: {preflight[0]}", flush=True)
     env, new_claim = environment(args)
     have_config = CONFIG.exists()
@@ -916,8 +939,6 @@ def install_controller(args, stage, package, preflight):
         BUNDLE_DIR.chmod(0o755)
     run("install", "-d", "-o", ACCOUNT, "-g", ACCOUNT, "-m", "0700", STATE_DIR)
     run("install", "-d", "-o", "root", "-g", ACCOUNT, "-m", "0750", CONFIG_DIR)
-    if provision_mihomo:
-        install_mihomo()
     updates[BINARY_PATH] = (binary.read_bytes(), 0o755)
     if (package / "host/cluster.py").is_file():
         updates[CLUSTER_BUNDLE] = (cluster_bundle(package), 0o644)
@@ -931,7 +952,11 @@ def install_controller(args, stage, package, preflight):
     active = subprocess.run(["systemctl", "is-active", "--quiet", UNIT]).returncode == 0
     enabled = subprocess.run(["systemctl", "is-enabled", "--quiet", UNIT],
                              stderr=subprocess.DEVNULL).returncode == 0
+    mihomo_receipt = None
+    gateway = None
     try:
+        if provision_mihomo:
+            mihomo_receipt = install_mihomo()
         for path, (data, mode) in updates.items():
             group = account.pw_gid if mode == 0o640 else 0
             write_file(path, data, mode, group)
@@ -939,6 +964,13 @@ def install_controller(args, stage, package, preflight):
         run("systemctl", "enable", UNIT)
         run("systemctl", "restart", UNIT)
         health(config, tls_name)
+        fresh_bootstrap = (provision_mihomo and not have_config and not existing_wireguard()
+                           and policy.get("bootstrap", {}).get("allow_setup") is True)
+        if fresh_bootstrap or resume_bootstrap:
+            inputs = {"deployment": args.deployment}
+            if args.wg_endpoint:
+                inputs["endpoint"] = args.wg_endpoint
+            gateway = host_request("bootstrap.apply", inputs)
     except (InstallError, OSError, ValueError, subprocess.SubprocessError):
         subprocess.run(["systemctl", "stop", UNIT], check=False)
         if not enabled:
@@ -951,7 +983,17 @@ def install_controller(args, stage, package, preflight):
         run("systemctl", "daemon-reload")
         if active:
             run("systemctl", "start", UNIT)
+        if mihomo_receipt:
+            try:
+                host_request("mihomo.rollback", {"token": mihomo_receipt})
+            except InstallError as error:
+                raise InstallError("Fresh Mihomo setup could not be fully rolled back") from error
         raise
+    if gateway:
+        print(f"WireGuard {gateway['interface']} UDP {gateway['port']}, endpoint {gateway['endpoint']}", flush=True)
+        print(f"WireGuard DNS {gateway['dns_address']}", flush=True)
+        if gateway.get("lan_address"):
+            print(f"LAN DNS {gateway['lan_address']}; route {gateway['fake_ip_range']} via this address", flush=True)
 
 
 def main():

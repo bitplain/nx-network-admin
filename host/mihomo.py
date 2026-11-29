@@ -38,6 +38,10 @@ MANAGED_HOME = MANAGED_RUNTIME
 MANAGED_NAME = "nx-network-admin"
 MANAGED_PORT = 7890
 GATEWAY_PORT = 17893
+GATEWAY_DNS_PORT = 17853
+GATEWAY_FAKE_IP_RANGE = "198.18.0.1/16"
+GATEWAY_DOH = "https://1.1.1.1/dns-query"
+GATEWAY_DNS_PROBE = "nx-network-admin-ready.invalid"
 GATEWAY_STATE = "wireguard-gateway.json"
 SUBSCRIPTION_GROUP = "NX-VPN"
 SUBSCRIPTION_LIMIT = 3
@@ -835,25 +839,55 @@ def _subscription_payload(digest):
     return STATE_DIR / f"subscription-{digest}.data"
 
 
-def _gateway_enabled():
+def _gateway_state():
     path = STATE_DIR / GATEWAY_STATE
     if not path.exists() and not path.is_symlink():
-        return False
+        return None
     try:
         state = _object(json.loads(_read(path, private=True, limit=8192)[0]))
     except FileNotFoundError:
-        return False
+        return None
     _require(state.get("phase") in {"preparing", "applied", "reverting"},
              "Invalid WireGuard gateway state")
-    return state["phase"] != "reverting"
+    return None if state["phase"] == "reverting" else state
 
 
-def _subscription_config(state, credential_directory, *, gateway_enabled=None):
+def _gateway_enabled():
+    return _gateway_state() is not None
+
+
+def _gateway_options(enabled, dns):
+    if enabled is not None:
+        return enabled, dns if enabled else None
+    state = _gateway_state()
+    if state is None:
+        return False, None
+    settings = state.get("dns")
+    if settings is None:
+        return True, None
+    return True, {**settings, "interface": state["interface"]}
+
+
+def _managed_gateway_dns(config, settings):
+    address = str(ipaddress.IPv4Address(settings["address"]))
+    _require(settings["mode"] == "fake-ip", "Invalid WireGuard gateway DNS mode")
+    config["dns"] = {
+        "enable": True, "ipv6": False, "listen": f"{address}:{GATEWAY_DNS_PORT}",
+        "enhanced-mode": "fake-ip", "fake-ip-range": GATEWAY_FAKE_IP_RANGE,
+        "fake-ip-filter-mode": "rule", "fake-ip-ttl": 5,
+        "fake-ip-filter": [f"RULE-SET,{MANAGED_NAME},fake-ip", "MATCH,real-ip"],
+        "default-nameserver": ["1.1.1.1"], "nameserver": [GATEWAY_DOH],
+        "proxy-server-nameserver": [GATEWAY_DOH], "direct-nameserver": [GATEWAY_DOH],
+        "use-hosts": True, "use-system-hosts": True,
+    }
+    config["hosts"] = {GATEWAY_DNS_PROBE: "127.0.0.1"}
+
+
+def _subscription_config(state, credential_directory, *, gateway_enabled=None, gateway_dns=None):
     config = _yaml_object(_install_content()[MANAGED_CONFIG][0])
     names = sorted(state["subscriptions"])
     config["rules"][0] = f"RULE-SET,{MANAGED_NAME},{_subscription_group(state)}"
-    if gateway_enabled is None:
-        gateway_enabled = _gateway_enabled()
+    gateway_enabled, gateway_dns = _gateway_options(gateway_enabled, gateway_dns)
     if gateway_enabled:
         config["tproxy-port"] = GATEWAY_PORT
         config["sniffer"] = {
@@ -861,6 +895,8 @@ def _subscription_config(state, credential_directory, *, gateway_enabled=None):
             "sniff": {"HTTP": {"ports": [80, "8080-8880"]},
                       "TLS": {"ports": [443, 8443]}, "QUIC": {"ports": [443]}},
         }
+        if gateway_dns is not None:
+            _managed_gateway_dns(config, gateway_dns)
     if not names:
         return _json_bytes(config)
     config["proxy-providers"] = {
@@ -878,10 +914,9 @@ def _subscription_config(state, credential_directory, *, gateway_enabled=None):
     return _json_bytes(config)
 
 
-def _subscription_files(state, *, gateway_enabled=None):
+def _subscription_files(state, *, gateway_enabled=None, gateway_dns=None):
     config, dropin = _subscription_active_config(), _subscription_dropin()
-    if gateway_enabled is None:
-        gateway_enabled = _gateway_enabled()
+    gateway_enabled, gateway_dns = _gateway_options(gateway_enabled, gateway_dns)
     if not state["subscriptions"] and not gateway_enabled:
         return {config: None, dropin: None}
     lines = [
@@ -895,7 +930,14 @@ def _subscription_files(state, *, gateway_enabled=None):
         lines.extend(("AmbientCapabilities=CAP_NET_RAW", "CapabilityBoundingSet=CAP_NET_RAW"))
     for name, entry in sorted(state["subscriptions"].items()):
         lines.append(f"LoadCredential=nx-sub-{name}:{_subscription_payload(entry['digest'])}")
-    return {config: _subscription_config(state, SUBSCRIPTION_CREDENTIALS, gateway_enabled=gateway_enabled),
+    if gateway_dns is not None:
+        interface = gateway_dns["interface"]
+        _require(isinstance(interface, str) and re.fullmatch(r"wg-nx[A-Za-z0-9_.-]{0,10}", interface),
+                 "Invalid WireGuard interface for the DNS listener")
+        unit = f"wg-quick@{interface}.service"
+        lines.extend(("", "[Unit]", f"Wants={unit}", f"After={unit}"))
+    return {config: _subscription_config(state, SUBSCRIPTION_CREDENTIALS, gateway_enabled=gateway_enabled,
+                                         gateway_dns=gateway_dns),
             dropin: ("\n".join(lines) + "\n").encode()}
 
 
@@ -986,15 +1028,15 @@ def _read_subscription_payload(entry):
     return body
 
 
-def _validate_subscription_candidate(state, *, gateway_enabled=None):
-    if not state["subscriptions"]:
+def _validate_subscription_candidate(state, *, gateway_enabled=None, gateway_dns=None):
+    if not state["subscriptions"] and gateway_enabled is not True:
         return
     with tempfile.TemporaryDirectory(prefix="validate-subscription-", dir=STATE_DIR) as directory:
         home = Path(directory)
         for name, entry in state["subscriptions"].items():
             _write(home / f"nx-sub-{name}", _read_subscription_payload(entry))
         config = home / "config.json"
-        _write(config, _subscription_config(state, home, gateway_enabled=gateway_enabled))
+        _write(config, _subscription_config(state, home, gateway_enabled=gateway_enabled, gateway_dns=gateway_dns))
         env = {**COMMAND_ENV, "SAFE_PATHS": str(MANAGED_CONFIG.parent)}
         with _open(MANAGED_BINARY, limit=BINARY_LIMIT):
             result = _command((MANAGED_BINARY, "-t", "-d", home, "-f", config), check=False, env=env)
