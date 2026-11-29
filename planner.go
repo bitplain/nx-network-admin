@@ -457,13 +457,19 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 				return out, err
 			}
 		}
+		validGroup := subscriptionGroupPattern.MatchString(p.Group) && p.Group == strings.TrimSpace(p.Group)
 		if p.Action == "select" {
-			if !subscriptionName.MatchString(p.Name) || !subscriptionGroupPattern.MatchString(p.Group) ||
-				p.Group != strings.TrimSpace(p.Group) || p.Exit < 1 || p.Exit > 30 || p.URL != "" || p.Route != "" {
+			if !subscriptionName.MatchString(p.Name) || !validGroup || p.Exit < 1 || p.Exit > 30 || p.URL != "" || p.Route != "" {
 				return out, errors.New("Выберите выход подписки и разрешённую группу Mihomo")
 			}
 			out.args["name"], out.args["group"], out.args["exit"] = p.Name, p.Group, p.Exit
 			out.Summary = "Выбрать выход VPN-подписки " + p.Name
+		} else if p.Action == "fallback" {
+			if !validGroup || strings.EqualFold(p.Group, "PROXY") || p.Name != "" || p.Exit != 0 || p.URL != "" || p.Route != "" {
+				return out, errors.New("Для возврата на PROXY укажите отдельную группу Mihomo")
+			}
+			out.args["group"] = p.Group
+			out.Summary = "Вернуть PROXY в группе " + p.Group
 		} else if p.Group != "" || p.Exit != 0 {
 			return out, errors.New("Группа и номер выхода нужны для выбора выхода подписки")
 		} else if p.Action == "route" {
@@ -549,11 +555,16 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 			if summary.Route != "vpn" && summary.Route != "direct" {
 				return out, errRPC
 			}
-			if p.Action == "select" {
+			switch p.Action {
+			case "select":
 				if summary.Group != p.Group || !subscriptionExitLabelPattern.MatchString(summary.ExitLabel) {
 					return out, errRPC
 				}
-			} else {
+			case "fallback":
+				if summary.Group != p.Group || summary.ExitLabel != "PROXY" {
+					return out, errRPC
+				}
+			default:
 				summary.Group, summary.ExitLabel = "", ""
 			}
 			row.Summary, _ = json.Marshal(summary)

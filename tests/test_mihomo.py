@@ -297,6 +297,177 @@ rules:
         self.assertEqual(self.config.read_bytes(), modified)
 
 
+class DedicatedSubscriptionTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name).resolve()
+        self.config = self.home / "config.yaml"
+        self.state = self.home / "state"
+        self.proxy_block = b"""  - name: PROXY  # working route
+    type: fallback
+    proxies: [DIRECT, primary, secondary]
+    url: https://example.net/generate_204
+    interval: 300
+"""
+        self.original = (
+            b"# Existing operator settings\nmode: rule\ntun: {enable: true}\n"
+            b"proxy-groups:\n" + self.proxy_block +
+            b"  - {name: Operator, type: select, proxies: [DIRECT, secondary]}\n"
+            b"# Keep this rule and the ordering of existing groups\nrules: ['MATCH,PROXY']\n"
+        )
+        self.config.write_bytes(self.original)
+        self.config.chmod(0o600)
+        self.policy = {
+            "config": str(self.config), "binary": str(self.home / "mihomo"),
+            "controller": {"address": "127.0.0.1:9090"}, "subscription_select_group": "NX-VPN",
+        }
+        self.upsert = {"action": "upsert", "name": "fixture", "route": "vpn",
+                       "url": "https://example.net/fixtures?token=synthetic-test"}
+        self.live = yaml.safe_load(self.original)
+        self.selected = {"Operator": "secondary"}
+        self.reload_count = 0
+        self.put_paths = []
+        for replacement in (
+            patch.object(mihomo, "STATE_DIR", self.state),
+            patch.object(mihomo, "_adopted_live_config"),
+            patch.object(mihomo, "_validate_config"),
+            patch.object(mihomo, "_controller_request", side_effect=self.controller),
+            patch.object(mihomo, "_systemctl", return_value=SimpleNamespace(stdout=b"active")),
+            patch.object(mihomo, "_download_subscription", return_value=b"fixture-payload"),
+        ):
+            replacement.start()
+            self.addCleanup(replacement.stop)
+
+    def controller(self, _, method, path, body=None):
+        providers = {
+            name: {"vehicleType": "File", "proxies": [{"type": "Http", "name": "[NX fixture] hidden-exit"}]}
+            for name in self.live.get("proxy-providers", {})
+        }
+        proxies = {}
+        for group in self.live["proxy-groups"]:
+            name = group["name"]
+            if group["type"] == "fallback":
+                proxies[name] = {"type": "Fallback", "now": "primary", "all": group["proxies"]}
+                continue
+            available = group.get("proxies", []) + [
+                row["name"] for provider in group.get("use", []) for row in providers[provider]["proxies"]
+            ]
+            now = self.selected.get(name)
+            proxies[name] = {"type": "Selector", "now": now if now in available else available[0], "all": available}
+        if (method, path) == ("GET", "/proxies"):
+            return {"proxies": proxies}
+        if (method, path) == ("GET", "/providers/proxies"):
+            return {"providers": providers}
+        if (method, path) == ("PUT", "/configs?force=false"):
+            self.reload_count += 1
+            self.live = yaml.safe_load(self.config.read_bytes())
+            return None
+        if path.startswith("/proxies/"):
+            name = path.removeprefix("/proxies/")
+            if method == "GET":
+                return proxies[name]
+            if method == "PUT":
+                self.put_paths.append(path)
+                self.assertEqual(proxies[name]["type"], "Selector")
+                target = json.loads(body)["name"]
+                self.assertIn(target, proxies[name]["all"])
+                self.selected[name] = target
+                return None
+        self.fail(f"Unexpected controller request: {method} {path}")
+
+    def preview(self, args):
+        return mihomo.handle("mihomo.subscription.preview", args, self.policy)
+
+    def apply(self, args):
+        preview = self.preview(args)
+        self.assertNotIn("synthetic-test", json.dumps(preview))
+        return mihomo.handle("mihomo.subscription.apply", {**args, "revision": preview["revision"]}, self.policy)
+
+    def rollback(self, result):
+        mihomo.handle("mihomo.rollback", {"token": result["token"]}, self.policy)
+
+    def inventory(self):
+        return mihomo.handle("mihomo.inventory", {}, self.policy)
+
+    def test_group_is_owned_without_touching_fallback_then_select_delete_and_rollback(self):
+        self.assertEqual(self.inventory()["subscription_groups"], ["NX-VPN"])
+        self.assertFalse(self.inventory()["subscription_dedicated_ready"])
+        upsert = self.apply(self.upsert)
+        document = yaml.safe_load(self.config.read_bytes())
+        providers = document.pop("proxy-providers")
+        group = document["proxy-groups"].pop()
+        self.assertEqual(group, {"name": "NX-VPN", "type": "select", "proxies": ["PROXY"], "use": ["nx-sub-fixture"]})
+        self.assertEqual(set(providers), {"nx-sub-fixture"})
+        self.assertEqual(document, yaml.safe_load(self.original))
+        self.assertIn(self.proxy_block, self.config.read_bytes())
+        self.assertEqual(self.inventory()["subscription_dedicated_selection"], "PROXY")
+        self.assertTrue(self.inventory()["subscription_dedicated_ready"])
+
+        selector = self.apply({"action": "select", "name": "fixture", "group": "NX-VPN", "exit": 1})
+        self.assertEqual(self.inventory()["subscription_dedicated_selection"], "VPN: fixture")
+        self.assertNotIn("hidden-exit", json.dumps(self.inventory()))
+        with self.assertRaisesRegex(ValueError, "Return .* to PROXY"):
+            self.preview({"action": "delete", "name": "fixture"})
+        config_with_subscription = self.config.read_bytes()
+        fallback_args = {"action": "fallback", "group": "NX-VPN"}
+        self.assertEqual(self.preview(fallback_args)["summary"]["exit_label"], "PROXY")
+        fallback = self.apply(fallback_args)
+        self.assertEqual(self.inventory()["subscription_dedicated_selection"], "PROXY")
+        self.assertEqual(self.config.read_bytes(), config_with_subscription)
+        self.assertEqual(self.reload_count, 1)
+        self.rollback(fallback)
+        self.assertEqual(self.inventory()["subscription_dedicated_selection"], "VPN: fixture")
+        self.rollback(selector)
+        self.assertEqual(self.inventory()["subscription_dedicated_selection"], "PROXY")
+
+        removed = self.apply({"action": "delete", "name": "fixture"})
+        self.assertTrue(self.inventory()["subscription_dedicated_ready"])
+        self.assertEqual(self.inventory()["subscriptions"], [])
+        self.assertEqual(yaml.safe_load(self.config.read_bytes())["proxy-groups"][-1]["proxies"], ["PROXY"])
+        self.assertIn(self.proxy_block, self.config.read_bytes())
+        self.rollback(removed)
+        self.assertEqual(self.config.read_bytes(), config_with_subscription)
+        self.rollback(upsert)
+        self.assertEqual(self.config.read_bytes(), self.original)
+        self.assertFalse((self.state / "subscriptions.json").exists())
+        self.assertTrue(all(path == "/proxies/NX-VPN" for path in self.put_paths))
+
+    def test_flow_yaml_retains_existing_proxy_bytes_and_rule_order(self):
+        fallback = b'{"name": "PROXY","type":"fallback", "proxies":["DIRECT"],"interval":300}'
+        fixture = b'{"rules": ["MATCH,PROXY"],"proxy-groups":[' + fallback + b'],}\n'
+        document = yaml.safe_load(fixture)
+        self.config.write_bytes(fixture)
+        self.live = document
+        result = self.apply(self.upsert)
+        actual = self.config.read_bytes()
+        self.assertIn(fallback, actual)
+        self.assertEqual(yaml.safe_load(actual)["rules"], document["rules"])
+        self.rollback(result)
+        self.assertEqual(self.config.read_bytes(), fixture)
+
+    def test_existing_nx_vpn_collision_is_rejected_before_download(self):
+        conflict = self.original.replace(b"  - {name: Operator", b"  - {name: NX-VPN")
+        self.config.write_bytes(conflict)
+        with self.assertRaisesRegex(ValueError, "already exists outside"):
+            self.preview(self.upsert)
+        self.assertEqual(self.config.read_bytes(), conflict)
+        self.assertFalse((self.state / "subscriptions.json").exists())
+
+    def test_wrong_fallback_and_mixed_policy_are_rejected(self):
+        altered = self.original.replace(b"type: fallback", b"type: select")
+        self.config.write_bytes(altered)
+        with self.assertRaisesRegex(ValueError, "existing PROXY fallback"):
+            self.preview(self.upsert)
+        self.config.write_bytes(self.original)
+        self.live = yaml.safe_load(altered)
+        with self.assertRaisesRegex(ValueError, "Running Mihomo must use PROXY"):
+            self.preview(self.upsert)
+        self.policy["subscription_groups"] = ["Operator"]
+        with self.assertRaisesRegex(ValueError, "Dedicated subscription group policy"):
+            self.preview(self.upsert)
+
+
 class MihomoInstallerTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

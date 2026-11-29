@@ -25,6 +25,7 @@ const subscriptionActions = {
   refresh: "Обновить VPN-подписку",
   route: "Изменить маршрут",
   select: "Выбрать выход подписки",
+  fallback: "Вернуть PROXY",
 };
 const subscriptionRoutes = {
   direct: "Напрямую",
@@ -899,6 +900,8 @@ function renderSubscriptions(host, mihomo) {
   info.append(element("h3", "", "VPN-подписки"));
   const managed = mihomo.subscriptions_managed === true;
   const groups = values(mihomo.subscription_groups);
+  const dedicatedGroup = subscriptionPublicText(mihomo.subscription_dedicated_group);
+  const dedicatedReady = Boolean(dedicatedGroup) && mihomo.subscription_dedicated_ready === true;
   const routes = groups.length ? subscriptionGroupRoutes : subscriptionRoutes;
   const editable = managed && state.readOnly === false && host.read_only !== true;
   const subscriptions = values(mihomo.subscriptions);
@@ -907,10 +910,26 @@ function renderSubscriptions(host, mihomo) {
     const route = element("p", "subscription-route");
     route.append(element("span", "muted", groups.length ? "Выходы подписок" : "Маршрут управляемых правил"), tag(routes[mihomo.route], mihomo.route === "vpn" ? "ok" : ""));
     info.append(route);
-    if (groups.length) info.append(element("p", "muted", "Группы Mihomo · " + groups.join(", ")));
+    if (dedicatedGroup) {
+      const message = dedicatedReady ? "Отдельная группа Mihomo · " + dedicatedGroup :
+        "Группа " + dedicatedGroup + " создастся при добавлении первой подписки. Начальный выход — PROXY.";
+      info.append(element("p", "muted", message));
+      const selected = subscriptionPublicText(mihomo.subscription_dedicated_selection);
+      const validSelection = selected === "PROXY" ||
+        (selected.startsWith("VPN: ") && subscriptionName.test(selected.slice(5)));
+      if (dedicatedReady && validSelection) {
+        info.append(element("p", "muted", "Выбрано в группе " + dedicatedGroup + " · " + selected));
+      }
+    } else if (groups.length) {
+      info.append(element("p", "muted", "Группы Mihomo · " + groups.join(", ")));
+    }
   }
   if (editable) {
     if (subscriptions.length) actions.append(button(groups.length ? "Настроить доступность выходов" : "Изменить маршрут", () => openOperation("mihomo.subscription", host.id, { action: "route" })));
+    const fallback = { action: "fallback", group: dedicatedGroup };
+    if (dedicatedReady && targetChoices("mihomo.subscription", host.id, fallback).length) {
+      actions.append(button("Вернуть PROXY", () => openOperation("mihomo.subscription", host.id, fallback)));
+    }
     actions.append(button("Добавить подписку", () => openOperation("mihomo.subscription", host.id, { action: "upsert" }), "button primary compact"));
   } else if (!managed) {
     info.append(element("p", "muted", "Управление подписками выключено в политике хоста."));
@@ -943,7 +962,7 @@ function renderSubscriptions(host, mihomo) {
     if (editable) {
       const rowActions = element("div", "actions");
       const controls = [["refresh", "Обновить"], ["upsert", "Заменить ссылку"], ["delete", "Удалить"]];
-      if (groups.length && mihomo.route === "vpn" && item.exits.length) controls.unshift(["select", "Выбрать выход"]);
+      if (groups.length && (!dedicatedGroup || dedicatedReady) && mihomo.route === "vpn" && item.exits.length) controls.unshift(["select", "Выбрать выход"]);
       for (const [action, label] of controls) {
         const control = button(label, () => openOperation("mihomo.subscription", host.id, { action, name: item.name }));
         const target = action === "upsert" ? " подписки " : " подписку ";
@@ -1220,8 +1239,13 @@ function targetChoices(kind, id = "", provider = null) {
     values(inventory(hostId).mihomo?.providers).some((item) => item.name === provider?.name && item.editable !== false && Array.isArray(item.rules)))) {
     choices.push(pair);
   }
-  if (kind === "mihomo.subscription" && cluster.hosts.includes(id) && cluster.hosts.every((hostId) =>
-    !provider?.name || provider.action === "upsert" || values(inventory(hostId).mihomo.subscriptions).some((item) => item.name === provider.name))) {
+  if (kind === "mihomo.subscription" && cluster.hosts.includes(id) && cluster.hosts.every((hostId) => {
+    const mihomo = inventory(hostId).mihomo;
+    if (provider?.action === "fallback") {
+      return mihomo.subscription_dedicated_ready === true && mihomo.subscription_dedicated_group === provider.group;
+    }
+    return !provider?.name || provider.action === "upsert" || values(mihomo.subscriptions).some((item) => item.name === provider.name);
+  })) {
     choices.unshift(pair);
   }
   return choices;
@@ -1331,6 +1355,11 @@ function subscriptionFields(action, name, mihomo) {
   hiddenAction.name = "action";
   hiddenAction.value = action;
   const fields = [hiddenAction];
+  const dedicatedGroup = subscriptionPublicText(mihomo.subscription_dedicated_group);
+  if (action === "fallback") {
+    fields.push(textField({ name: "group", label: "Группа Mihomo", value: dedicatedGroup, readOnly: true, full: true }));
+    return fields;
+  }
   if (action !== "route") {
     fields.push(textField({ id: "subscription-name", name: "name", label: "Имя подписки", value: name, readOnly: Boolean(name), placeholder: "vpn-main", maxLength: 64, pattern: subscriptionNamePattern, help: name ? "" : "Начните с латинской буквы или цифры. В имени также допустимы точка, дефис и подчёркивание.", full: true, required: true }));
   }
@@ -1359,15 +1388,17 @@ function subscriptionFields(action, name, mihomo) {
     const label = element("label", "span-all");
     const title = element("span", "", groups.length ? "Доступность выходов в группах" : "Маршрут управляемых правил");
     title.id = "subscription-route-label";
-    const help = element("span", "help", groups.length ?
-      "Выходы добавляются в группы " + groups.join(", ") + ". Текущий выбор группы сохраняется." :
-      "Через VPN идут соединения, совпавшие с управляемыми правилами этого узла. Остальной трафик идёт напрямую.");
+    const guidance = dedicatedGroup ? "Выходы будут доступны в группе " + dedicatedGroup + ". После сохранения выход можно выбрать отдельно." :
+      groups.length ? "Выходы добавляются в группы " + groups.join(", ") + ". Текущий выбор группы сохраняется." :
+        "Через VPN идут соединения, совпавшие с управляемыми правилами этого узла. Остальной трафик идёт напрямую.";
+    const help = element("span", "help", guidance);
     help.id = "subscription-route-help";
     const route = element("select");
     route.name = "route";
     route.setAttribute("aria-labelledby", title.id);
     route.setAttribute("aria-describedby", help.id);
     selectOptions(route, Object.entries(routes), action === "upsert" ? "Сохранить текущий режим" : "");
+    if (action === "upsert" && dedicatedGroup && mihomo.subscription_dedicated_ready !== true) route.value = "vpn";
     if (action === "route" && Object.hasOwn(routes, mihomo.route)) route.value = mihomo.route;
     label.append(title, route, help);
     fields.push(label);
@@ -1458,7 +1489,7 @@ function readPlan() {
   }
   if (kind === "mihomo.subscription") {
     plan.action = read("action");
-    if (plan.action !== "route") plan.name = read("name");
+    if (plan.action !== "route" && plan.action !== "fallback") plan.name = read("name");
     const route = read("route");
     if (route) plan.route = route;
     if (plan.action === "upsert") {
@@ -1472,9 +1503,9 @@ function readPlan() {
       }
       plan.url = url;
     }
-    if (plan.action === "select") {
+    if (plan.action === "select" || plan.action === "fallback") {
       plan.group = read("group");
-      plan.exit = Number(read("exit"));
+      if (plan.action === "select") plan.exit = Number(read("exit"));
     }
   }
   return plan;
@@ -1592,11 +1623,12 @@ function renderPreview(plan, request) {
     if (revision) item.append(element("p", "mono", "Ревизия " + revision));
     if (subscription) {
       const { route, subscription_count, group, exit_label } = host.summary || {};
-      const groups = values(inventory(host.id).mihomo?.subscription_groups);
+      const mihomo = inventory(host.id).mihomo;
+      const groups = values(mihomo?.subscription_groups);
       const routes = groups.length ? subscriptionGroupRoutes : subscriptionRoutes;
       item.append(detailList([
         ["Подписка", request.name],
-        ["Группа Mihomo", subscriptionPublicText(group)],
+        ["Группа Mihomo", subscriptionPublicText(group || mihomo?.subscription_dedicated_group)],
         ["Выход подписки", subscriptionPublicText(exit_label)],
         [groups.length ? "Доступность выходов в группах" : "Маршрут управляемых правил", Object.hasOwn(routes, route) ? routes[route] : ""],
         ["Подписок после применения", Number.isInteger(subscription_count) ? subscription_count : null],

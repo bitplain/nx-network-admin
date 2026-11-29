@@ -200,11 +200,15 @@ def parse_arguments():
     parser.add_argument("--wg-endpoint", metavar="HOST[:UDP_PORT]")
     parser.add_argument("--skip-mihomo", action="store_true")
     parser.add_argument("--allow-cluster-adoption", action="store_true", help="authorize the existing-cluster wizard")
+    parser.add_argument("--subscription-select-group", choices=("NX-VPN",),
+                        help="allow a dedicated subscription selector for existing Mihomo")
     parser.add_argument("--uninstall", action="store_true")
     parser.add_argument("--purge", action="store_true", help="also delete the controller's configuration and state")
     args = parser.parse_args(argv)
     if args.allow_cluster_adoption and (args.controller_only or args.read_only or args.uninstall):
         raise InstallError("Cluster adoption needs the full local controller install")
+    if args.subscription_select_group is not None and (args.controller_only or args.uninstall):
+        raise InstallError("Enabling a subscription selector requires the full local install")
     if args.purge and not args.uninstall:
         raise InstallError("--purge requires --uninstall")
     if args.version is not None and not TAG.fullmatch(args.version):
@@ -946,10 +950,19 @@ def install_controller(args, stage, package, preflight):
     adopted_policy = None
     if preflight is not None:
         policy_file, policy = prepare_local_policy(preflight, package, stage, read_only=args.read_only)
-        if args.allow_cluster_adoption:
+        if args.allow_cluster_adoption or args.subscription_select_group is not None:
             if preflight[0] != "existing":
-                raise InstallError("Cluster adoption permission requires an independently managed local Mihomo")
-            policy = {**policy, "cluster": {**policy.get("cluster", {}), "allow_adopt": True}}
+                raise InstallError("Cluster adoption and dedicated subscriptions require independently managed Mihomo")
+            policy = dict(policy)
+            if args.allow_cluster_adoption:
+                policy["cluster"] = {**policy.get("cluster", {}), "allow_adopt": True}
+            if args.subscription_select_group is not None:
+                mihomo_policy = dict(policy.get("mihomo", {}))
+                previous = mihomo_policy.get("subscription_select_group")
+                if "subscription_groups" in mihomo_policy or previous not in (None, args.subscription_select_group):
+                    raise InstallError("The existing subscription group policy must be migrated explicitly")
+                mihomo_policy["subscription_select_group"] = args.subscription_select_group
+                policy["mihomo"] = mihomo_policy
             if policy_file is None:
                 adopted_policy = (json.dumps(policy, indent=2).encode() + b"\n", 0o600)
             else:

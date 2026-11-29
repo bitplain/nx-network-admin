@@ -49,6 +49,7 @@ GATEWAY_DOH = "https://1.1.1.1/dns-query"
 GATEWAY_DNS_PROBE = "nx-network-admin-ready.invalid"
 GATEWAY_STATE = "wireguard-gateway.json"
 SUBSCRIPTION_GROUP = "NX-VPN"
+SUBSCRIPTION_FALLBACK = "PROXY"
 SUBSCRIPTION_LIMIT = 3
 SUBSCRIPTION_BYTES = 256 * 1024
 SUBSCRIPTION_TIMEOUT = 15
@@ -522,6 +523,13 @@ class _Host:
         self.policy = _object(policy)
         self.managed = _owned_manifest() is not None
         self.subscription_groups = ()
+        self.subscription_select_group = ""
+        if "subscription_select_group" in self.policy:
+            _require(not self.managed and "subscription_groups" not in self.policy
+                     and self.policy["subscription_select_group"] == SUBSCRIPTION_GROUP,
+                     "Dedicated subscription group policy requires NX-VPN on externally managed Mihomo")
+            self.subscription_select_group = SUBSCRIPTION_GROUP
+            self.subscription_groups = (SUBSCRIPTION_GROUP,)
         if not self.managed and "subscription_groups" in self.policy:
             groups = self.policy["subscription_groups"]
             _require(isinstance(groups, list) and 0 < len(groups) <= 16 and all(
@@ -530,6 +538,11 @@ class _Host:
             ) and len(set(groups)) == len(groups), "Invalid Mihomo subscription group policy")
             self.subscription_groups = tuple(sorted(groups))
         self.subscription_state = _subscription_state() if self.managed or self.subscription_groups else _empty_subscriptions()
+        owned_group = self.subscription_state.get("dedicated_group")
+        _require(not owned_group or owned_group == self.subscription_select_group,
+                 "Mihomo dedicated subscription group policy has changed")
+        _require(not self.subscription_select_group or owned_group or not self.subscription_state["subscriptions"],
+                 "Remove subscriptions from the previous Mihomo selector before enabling NX-VPN")
         if self.managed:
             self.binary, self.config, self.home = MANAGED_BINARY, MANAGED_CONFIG, MANAGED_HOME
             self.providers = {
@@ -594,10 +607,15 @@ def _inventory(host):
         for name in sorted(host.subscription_state["subscriptions"]):
             labels = exits.get(name, [])
             subscriptions.append({"name": name, "exits": labels[:30], "exit_count": len(labels)})
-    return {"version": _version(binary) if exists else "", "installed": exists, "providers": providers,
-            "subscriptions_managed": host.supports_subscriptions(),
-            "subscription_groups": list(host.subscription_groups),
-            "subscriptions": subscriptions, "route": host.subscription_state["route"]}
+    result = {"version": _version(binary) if exists else "", "installed": exists, "providers": providers,
+              "subscriptions_managed": host.supports_subscriptions(),
+              "subscription_groups": list(host.subscription_groups),
+              "subscriptions": subscriptions, "route": host.subscription_state["route"]}
+    if host.subscription_select_group:
+        ready, selection = _dedicated_subscription_status(host)
+        result.update({"subscription_dedicated_group": host.subscription_select_group,
+                       "subscription_dedicated_ready": ready, "subscription_dedicated_selection": selection})
+    return result
 
 
 def _target_revision(host):
@@ -842,7 +860,9 @@ def _subscription_state():
         state = _object(json.loads(_read(STATE_DIR / "subscriptions.json", private=True)[0]))
     except FileNotFoundError:
         return _empty_subscriptions()
-    _require(set(state) == {"route", "subscriptions"} and state["route"] in ("direct", "vpn"),
+    _require({"route", "subscriptions"} <= set(state) <= {"route", "subscriptions", "dedicated_group"}
+             and state["route"] in ("direct", "vpn")
+             and ("dedicated_group" not in state or state["dedicated_group"] == SUBSCRIPTION_GROUP),
              "Invalid Mihomo subscription state")
     entries = _object(state["subscriptions"])
     _require(len(entries) <= SUBSCRIPTION_LIMIT and (entries or state["route"] == "direct"),
@@ -1068,13 +1088,26 @@ def _adopted_layout(host, raw, before, after):
     previous = sorted(owned) if before["route"] == "vpn" else []
     groups = document.get("proxy-groups")
     _require(isinstance(groups, list), "Existing Mihomo has no approved selector groups")
+    dedicated = host.subscription_select_group
+    had_dedicated = bool(before.get("dedicated_group"))
+    has_dedicated = bool(after.get("dedicated_group"))
+    if dedicated:
+        proxies = document.get("proxies") or []
+        _require(isinstance(proxies, list) and all(isinstance(item, dict) for item in proxies),
+                 "Invalid Mihomo proxy configuration")
+        _require(dedicated not in providers and all(item.get("name") != dedicated for item in proxies),
+                 "The dedicated NX-VPN group name collides with an existing proxy")
     changes = {}
     seen = set()
+    fallback = False
     for group in groups:
         item = _object(group)
         name = item.get("name")
         _require(isinstance(name, str) and name not in seen, "Invalid or duplicate Mihomo group")
         seen.add(name)
+        if dedicated and name == SUBSCRIPTION_FALLBACK:
+            _require(item.get("type") == "fallback", "Dedicated NX-VPN requires an existing PROXY fallback group")
+            fallback = True
         _require(not item.get("include-all") and not item.get("include-all-providers"),
                  "Automatic Mihomo provider inclusion is incompatible with scoped subscriptions")
         current = item.get("use", [])
@@ -1082,13 +1115,28 @@ def _adopted_layout(host, raw, before, after):
                  "Invalid Mihomo provider references")
         attached = sorted(value for value in current if value.startswith(SUBSCRIPTION_PROVIDER_PREFIX))
         approved = name in host.subscription_groups
+        if dedicated and name == dedicated:
+            _require(had_dedicated, "The dedicated NX-VPN group already exists outside the addon")
+            _require(set(item) <= {"name", "type", "proxies", "use"}
+                     and item.get("proxies") == [SUBSCRIPTION_FALLBACK] and sorted(current) == previous,
+                     "The dedicated NX-VPN group has been changed outside the addon")
         _require(attached == (previous if approved else []), "Mihomo subscription group membership has changed")
         if approved:
             _require(item.get("type") == "select", "Only approved existing Mihomo selectors support subscriptions")
             if attached != desired:
                 changes[name] = [value for value in current if not value.startswith(SUBSCRIPTION_PROVIDER_PREFIX)] + desired
-    _require(set(host.subscription_groups) <= seen, "A Mihomo subscription selector does not exist")
-    return document, providers, updated, changes
+    addition = None
+    if dedicated:
+        _require(fallback, "Dedicated NX-VPN requires an existing PROXY fallback group")
+        if had_dedicated:
+            _require(dedicated in seen and has_dedicated, "The dedicated NX-VPN group is missing")
+        elif has_dedicated:
+            addition = {"name": dedicated, "type": "select", "proxies": [SUBSCRIPTION_FALLBACK]}
+            if desired:
+                addition["use"] = desired
+    else:
+        _require(set(host.subscription_groups) <= seen, "A Mihomo subscription selector does not exist")
+    return document, providers, updated, changes, addition
 
 
 def _yaml_entry(node, key):
@@ -1098,8 +1146,8 @@ def _yaml_entry(node, key):
 
 
 def _adopted_candidate(host, raw, before, after):
-    document, providers, updated, changes = _adopted_layout(host, raw, before, after)
-    if providers == updated and not changes:
+    document, providers, updated, changes, addition = _adopted_layout(host, raw, before, after)
+    if providers == updated and not changes and not addition:
         return raw
     # Keep untouched YAML bytes and ordering. This also preserves operator comments outside edited fields.
     source = raw.decode("utf-8")
@@ -1112,9 +1160,6 @@ def _adopted_candidate(host, raw, before, after):
     for group in document["proxy-groups"]:
         if group["name"] in changes:
             group["use"] = changes[group["name"]]
-    if root.flow_style:
-        return (json.dumps(document, ensure_ascii=False) + "\n").encode()
-
     edits = []
 
     def end_index(node):
@@ -1128,7 +1173,12 @@ def _adopted_candidate(host, raw, before, after):
         edits.append((target.start_mark.index, end_index(target), json.dumps(value, ensure_ascii=False)))
 
     def insert(mapping, key, value):
-        _require(not mapping.flow_style and mapping.value, "Invalid Mihomo mapping for subscription editing")
+        if mapping.flow_style:
+            at = end_index(mapping.value[-1][1]) if mapping.value else mapping.start_mark.index + 1
+            prefix = ", " if mapping.value else ""
+            edits.append((at, at, prefix + json.dumps(key) + ": " + json.dumps(value, ensure_ascii=False)))
+            return
+        _require(mapping.value, "Invalid Mihomo mapping for subscription editing")
         mark = mapping.value[0][0].start_mark
         edits.append((mark.index, mark.index, f"{key}: {json.dumps(value, ensure_ascii=False)}\n" + " " * mark.column))
 
@@ -1153,6 +1203,20 @@ def _adopted_candidate(host, raw, before, after):
                 insert(node, "use", group["use"])
             else:
                 replace(entry, group["use"])
+    if addition:
+        encoded = json.dumps(addition, ensure_ascii=False)
+        after_last = end_index(groups.value[-1])
+        if groups.flow_style:
+            edits.append((after_last, after_last, ", " + encoded))
+        else:
+            line = " " * groups.start_mark.column + "- " + encoded + "\n"
+            if source[after_last - 1] == "\n":
+                edits.append((after_last, after_last, line))
+            else:
+                newline = source.find("\n", after_last)
+                at = newline + 1 if newline != -1 else len(source)
+                edits.append((at, at, line if newline != -1 else "\n" + line))
+        document["proxy-groups"].append(addition)
     for start, end, value in sorted(edits, reverse=True):
         if end > start and source[end - 1] == "\n":
             value += "\n"
@@ -1162,8 +1226,22 @@ def _adopted_candidate(host, raw, before, after):
     return candidate
 
 
-def _adopted_selections(host):
+def _adopted_selections(host, state=None):
     proxies = _object(_controller_request(host.controller, "GET", "/proxies").get("proxies"))
+    if host.subscription_select_group:
+        fallback = proxies.get(SUBSCRIPTION_FALLBACK)
+        _require(isinstance(fallback, dict) and fallback.get("type") == "Fallback",
+                 "Running Mihomo must use PROXY as a fallback group")
+        if state is not None:
+            dedicated = proxies.get(host.subscription_select_group)
+            if state.get("dedicated_group"):
+                _require(isinstance(dedicated, dict) and dedicated.get("type") == "Selector"
+                         and isinstance(dedicated.get("all"), list)
+                         and isinstance(dedicated.get("now"), str)
+                         and SUBSCRIPTION_FALLBACK in dedicated["all"] and dedicated["now"] in dedicated["all"],
+                         "Mihomo did not load the dedicated NX-VPN selector")
+            else:
+                _require(dedicated is None, "The dedicated NX-VPN group already exists in running Mihomo")
     return {name: proxy["now"] for name, proxy in proxies.items()
             if isinstance(proxy, dict) and proxy.get("type") == "Selector"
             and isinstance(proxy.get("now"), str) and proxy["now"]}
@@ -1179,6 +1257,23 @@ def _adopted_selector(host, group):
     return path, selector
 
 
+def _dedicated_subscription_status(host):
+    state = host.subscription_state
+    if not state.get("dedicated_group") or not host.controller:
+        return False, ""
+    try:
+        _adopted_layout(host, _read(host.config)[0], state, state)
+        selected = _adopted_selections(host, state)[host.subscription_select_group]
+    except (KeyError, OSError, ValueError):
+        return False, ""
+    if selected == SUBSCRIPTION_FALLBACK:
+        return True, SUBSCRIPTION_FALLBACK
+    for name in state["subscriptions"]:
+        if selected.startswith(f"[NX {name}] "):
+            return True, f"VPN: {name}"
+    return True, ""
+
+
 def _change_adopted_selector(host, group, selection):
     path, selector = _adopted_selector(host, group)
     _require(selection in selector["all"], "Requested Mihomo exit is not in the selector")
@@ -1189,6 +1284,12 @@ def _change_adopted_selector(host, group, selection):
 
 def _adopted_selection(host, state, args):
     name, group, index = args.get("name"), args.get("group"), args.get("exit")
+    if args["action"] == "fallback":
+        _require(group and group == host.subscription_select_group == state.get("dedicated_group"),
+                 "Returning to PROXY requires the addon-owned NX-VPN selector")
+        _, selector = _adopted_selector(host, group)
+        _require(SUBSCRIPTION_FALLBACK in selector["all"], "PROXY is not available in the dedicated NX-VPN selector")
+        return {"group": group, "before": selector["now"], "after": SUBSCRIPTION_FALLBACK}, SUBSCRIPTION_FALLBACK
     _require(isinstance(name, str) and name in state["subscriptions"] and state["route"] == "vpn",
              "Put the subscription exits in the approved Mihomo groups first")
     _require(type(index) is int and 1 <= index <= 30, "Invalid Mihomo subscription exit")
@@ -1227,12 +1328,18 @@ def _adopted_subscription_exits(host, state, *, strict):
 
 
 def _subscription_replica_fingerprint(host, state):
-    return _digest(_json_bytes({"groups": host.subscription_groups, "state": state}))
+    value = {"groups": host.subscription_groups, "state": state}
+    if host.subscription_select_group:
+        value["dedicated_group"] = host.subscription_select_group
+    return _digest(_json_bytes(value))
 
 
 def _adopted_reload(host, expected, selections):
     _adopted_live_config(host)
     _controller_request(host.controller, "PUT", "/configs?force=false", b"{}")
+    dedicated = expected.get("dedicated_group")
+    if dedicated and dedicated not in selections:
+        selections = {**selections, dedicated: SUBSCRIPTION_FALLBACK}
     current = _object(_controller_request(host.controller, "GET", "/proxies").get("proxies"))
     for name, selection in selections.items():
         group = _object(current.get(name))
@@ -1241,7 +1348,7 @@ def _adopted_reload(host, expected, selections):
                      "Subscription change would remove a selected Mihomo exit")
             path = "/proxies/" + urllib.parse.quote(name, safe="")
             _controller_request(host.controller, "PUT", path, _json_bytes({"name": selection}))
-    loaded_selections = _adopted_selections(host)
+    loaded_selections = _adopted_selections(host, expected)
     _require(all(loaded_selections.get(name) == selection for name, selection in selections.items()),
              "Mihomo selector choices did not survive subscription reload")
     if expected["subscriptions"]:
@@ -1265,19 +1372,20 @@ def _plan_subscription(host, args):
         base_config = _read(host.config)[0]
         _adopted_layout(host, base_config, state, state)
         installation = {"groups": host.subscription_groups, "config": _digest(base_config),
-                        "selections": _adopted_selections(host)}
+                        "selections": _adopted_selections(host, state)}
     entries = state["subscriptions"]
     action, name = args["action"], args.get("name", "")
-    _require(isinstance(action, str) and action in {"upsert", "delete", "route", "refresh", "select"},
+    _require(isinstance(action, str) and action in {"upsert", "delete", "route", "refresh", "select", "fallback"},
              "Invalid Mihomo subscription action")
-    if action == "select":
-        _require(bool(host.subscription_groups) and set(args) - {"revision"} == {"action", "name", "group", "exit"},
+    if action in {"select", "fallback"}:
+        expected = {"action", "group"} if action == "fallback" else {"action", "name", "group", "exit"}
+        _require(bool(host.subscription_groups) and set(args) - {"revision"} == expected,
                  "Mihomo exit selection requires an approved existing selector")
         selector, label = _adopted_selection(host, state, args)
         summary = {"name": name, "action": action, "route": state["route"], "subscription_count": len(entries),
                    "group": selector["group"], "exit_label": label}
         body = _json_bytes({"state": state, "target": _target_revision(host), "installation": installation,
-                            "selector": selector, "exit": args["exit"]})
+                            "selector": selector, "exit": args.get("exit")})
         revision = hmac.digest(_subscription_key(create=True), body, "sha256").hex()
         return {"revision": revision, "summary": summary,
                 "state_fingerprint": _digest(_json_bytes([_subscription_replica_fingerprint(host, state),
@@ -1299,8 +1407,14 @@ def _plan_subscription(host, args):
     route = args.get("route", state["route"] if count else "direct")
     _require(route in ("direct", "vpn") and (route == "direct" or count),
              "Mihomo VPN routing requires a subscription")
+    if host.subscription_select_group and state.get("dedicated_group"):
+        selected = installation["selections"][host.subscription_select_group]
+        removes_selection = ((route == "direct" and selected != SUBSCRIPTION_FALLBACK) or
+                             (action == "delete" and selected.startswith(f"[NX {name}] ")))
+        _require(not removes_selection, "Return the NX-VPN selection to PROXY before removing its active exit")
     summary = {"name": name, "action": action, "route": route,
-               "group": _subscription_group({"route": route}), "subscription_count": count}
+               "group": host.subscription_select_group or _subscription_group({"route": route}),
+               "subscription_count": count}
     body = _json_bytes({"state": state, "summary": summary, "url": args.get("url"),
                         "target": _target_revision(host), "installation": installation})
     revision = hmac.digest(_subscription_key(create=True), body, "sha256").hex()
@@ -1421,7 +1535,8 @@ def _adopted_activate(host, transaction, state, version, *, selections):
     _adopted_sources(host, state)
     _write(host.config, raw, config["mode"], (config["uid"], config["gid"]))
     _set_subscription_file(STATE_DIR / "subscriptions.json",
-                           _json_bytes(state) if state["subscriptions"] else None, mode=0o600)
+                           _json_bytes(state) if state["subscriptions"] or state.get("dedicated_group") else None,
+                           mode=0o600)
     _adopted_reload(host, state, selections)
 
 
@@ -1455,7 +1570,11 @@ def _check_subscription_rollback(host, transaction, *, allow_restored):
                  and (info.st_uid, info.st_gid) == (config["uid"], config["gid"]),
                  "Mihomo subscription rollback refused after configuration drift")
         if not allow_restored:
-            _require(_adopted_selections(host) == transaction["selections"],
+            expected = transaction["selections"]
+            dedicated = after.get("dedicated_group")
+            if dedicated and not before.get("dedicated_group"):
+                expected = {**expected, dedicated: SUBSCRIPTION_FALLBACK}
+            _require(_adopted_selections(host, after) == expected,
                      "Mihomo subscription rollback refused after a selector change")
 
 
@@ -1476,6 +1595,8 @@ def _subscription_target(host):
     revision = _target_revision(host).encode("ascii")
     if host.subscription_groups:
         revision += _json_bytes(host.subscription_groups)
+    if host.subscription_select_group:
+        revision += _json_bytes({"dedicated_group": host.subscription_select_group})
     return hmac.digest(_subscription_key(), revision, "sha256").hex()
 
 
@@ -1515,7 +1636,7 @@ def _apply_subscription(host, args):
     preview = _plan_subscription(host, args)
     _require(isinstance(args["revision"], str) and DIGEST_PATTERN.fullmatch(args["revision"])
              and hmac.compare_digest(args["revision"], preview["revision"]), "Mihomo subscription preview is stale")
-    if args["action"] == "select":
+    if args["action"] in {"select", "fallback"}:
         return _apply_subscription_selection(host, args, preview)
     before = host.subscription_state
     for entry in before["subscriptions"].values():
@@ -1529,6 +1650,8 @@ def _apply_subscription(host, args):
     elif action == "delete":
         del entries[name]
     after = {"route": route, "subscriptions": entries}
+    if host.subscription_select_group and (entries or before.get("dedicated_group")):
+        after["dedicated_group"] = host.subscription_select_group
     if before == after:
         return {"token": "", "revision": preview["revision"], "changed": False,
                 "state_fingerprint": _subscription_replica_fingerprint(host, after)}
