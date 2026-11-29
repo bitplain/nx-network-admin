@@ -3,6 +3,10 @@ set -eu
 base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 cd "$base"
 output=${RELEASE_OUTPUT_DIR:-dist}
+signing_key=${RELEASE_SIGNING_KEY:-}
+if [ -n "$signing_key" ]; then
+    signing_key=$(CDPATH='' cd -- "$(dirname -- "$signing_key")" && pwd)/$(basename -- "$signing_key")
+fi
 mkdir -p "$output"
 stage=$(mktemp -d "$output/build.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -36,12 +40,20 @@ for arch in amd64 arm64; do
             nx-network-admin-vip.service install.sh install-host.sh install-observer.sh install-vip.sh \
             README.md LICENSE THIRD_PARTY_NOTICES.txt host/*.py >SHA256SUMS
     )
+    if [ -n "$signing_key" ]; then
+        "${GO:-go}" run github.com/nx-panel/addon-kit/cmd/nx-addon sign-sums -key "$signing_key" \
+            "$package/SHA256SUMS" >"$package/SHA256SUMS.sig"
+    fi
     COPYFILE_DISABLE=1 tar --format=ustar "$@" -czf "$release/$name.tar.gz" -C "$stage" "$name"
 done
 (
     cd "$release"
     checksum install.sh nx-addon.json nx-network-admin-linux-amd64.tar.gz nx-network-admin-linux-arm64.tar.gz >SHA256SUMS
 )
+if [ -n "$signing_key" ]; then
+    "${GO:-go}" run github.com/nx-panel/addon-kit/cmd/nx-addon sign-sums -key "$signing_key" \
+        "$release/SHA256SUMS" >"$release/SHA256SUMS.sig"
+fi
 # The previous detached signature covers the previous bytes only.
 rm -f "$output/SHA256SUMS.sig"
 mv "$release"/* "$output/"

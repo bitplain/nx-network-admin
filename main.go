@@ -322,7 +322,21 @@ func hashPassword() error {
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "version" {
-		fmt.Println("0.1.6")
+		fmt.Println("0.1.7")
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "replica-update" {
+		flags := flag.NewFlagSet("replica-update", flag.ExitOnError)
+		filename := flags.String("config", "/etc/nx-network-admin/controller.json", "private controller config")
+		version := flags.String("version", "", "signed release tag")
+		_ = flags.Parse(os.Args[2:])
+		if flags.NArg() != 0 {
+			log.Fatal("Unexpected replica update arguments")
+		}
+		if err := updateReplica(*filename, *version, os.Stdin); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("Standby confirmed version", *version)
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "vip-gateway" {

@@ -16,6 +16,7 @@ OBSERVER_STATUS = Path("/var/lib/nx-network-observer/status.json")
 MODULES = Path("/usr/local/lib/nx-network-agent")
 MAX_REQUEST = 65536
 MAX_TRANSFER_REQUEST = 3 * 1024 * 1024 + 65536
+MAX_UPDATE_REQUEST = ((16 * 1024 * 1024 + 2) // 3) * 4 + 8192
 
 METHODS = {
     "wg.inventory": (set(), set()),
@@ -55,6 +56,7 @@ METHODS = {
     "cluster.ha.install": ({"token", "vip", "primary", "standby", "port", "interface", "primary_leaf",
                             "standby_leaf", "vip_cert", "vip_key", "peer_public"}, set()),
     "cluster.ha.rollback": ({"token"}, set()),
+    "cluster.update.install": ({"version", "archive"}, set()),
 }
 
 
@@ -73,7 +75,7 @@ def policy():
 
 
 def validate(raw):
-    if len(raw) > MAX_TRANSFER_REQUEST:
+    if len(raw) > MAX_UPDATE_REQUEST:
         raise ValueError("request is too large")
     req = json.loads(raw)
     if not isinstance(req, dict) or set(req) != {"version", "op", "args"} or type(req["version"]) is not int or req["version"] != 1:
@@ -82,7 +84,9 @@ def validate(raw):
     args = req["args"]
     if not isinstance(op, str) or op not in METHODS or not isinstance(args, dict):
         raise ValueError("operation is not supported")
-    if len(raw) > MAX_REQUEST and op != "cluster.mihomo.import":
+    limit = (MAX_UPDATE_REQUEST if op == "cluster.update.install" else
+             MAX_TRANSFER_REQUEST if op == "cluster.mihomo.import" else MAX_REQUEST)
+    if len(raw) > limit:
         raise ValueError("request is too large")
     required, optional = METHODS[op]
     if not required <= args.keys() or not args.keys() <= required | optional:
@@ -174,6 +178,12 @@ def execute(op, args, rules):
         cluster = rules.get("cluster", {})
         if not isinstance(cluster, dict):
             raise ValueError("invalid cluster host policy")
+        if op == "cluster.update.install":
+            if (os.environ.get("SSH_ORIGINAL_COMMAND") != "nx-network-agent-v1"
+                    or os.environ.get("SUDO_USER") != "nx-network-rpc"):
+                raise ValueError("Replica update requires its restricted SSH account")
+            from cluster_update import handle
+            return handle(op, args, rules, local=False)
         writable = rules.get("writes_enabled") is True and cluster.get("allow_create") is True
         if op not in ("cluster.inspect", "cluster.mihomo.inspect") and not writable:
             raise ValueError("host policy does not permit creating a managed VIP")
@@ -224,7 +234,7 @@ def main():
     os.environ["LC_ALL"] = "C"
     sys.path.insert(0, str(MODULES))
     try:
-        op, args = validate(sys.stdin.buffer.read(MAX_TRANSFER_REQUEST + 1))
+        op, args = validate(sys.stdin.buffer.read(MAX_UPDATE_REQUEST + 1))
         rules = policy()
         if op == "observer.inventory":
             return {"ok": True, "result": observer_status()}

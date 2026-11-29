@@ -116,6 +116,8 @@ HOST_POLICY = Path("/etc/nx-network-agent/policy.json")
 HOST_MODULE_DIR = Path("/usr/local/lib/nx-network-agent")
 MIHOMO_OWNER = Path("/var/lib/nx-network-agent/mihomo/installation.json")
 BOOTSTRAP_STATE = MIHOMO_OWNER.parent.parent / "bootstrap-gateway.json"
+HA_RECEIPT = BOOTSTRAP_STATE.with_name("cluster-ha.json")
+VIP_CONFIG = VIP_CONFIG_DIR / "gateway.json"
 MIHOMO_CONFIG = Path("/etc/mihomo/config.yaml")
 MIHOMO_SECRET = MIHOMO_CONFIG.with_name("controller-secret")
 MIHOMO_PROVIDER = MIHOMO_CONFIG.parent / "rules/nx-network-admin.yaml"
@@ -147,6 +149,7 @@ OPTIONAL_LIMITS = {
     "host/bootstrap.py": 128 * 1024,
     "host/cluster_mihomo.py": 256 * 1024,
     "host/cluster_ha.py": 256 * 1024,
+    "host/cluster_update.py": 256 * 1024,
     "host/subscriptions.py": 256 * 1024,
     "THIRD_PARTY_NOTICES.txt": 256 * 1024,
     "install-observer.sh": 128 * 1024,
@@ -154,6 +157,7 @@ OPTIONAL_LIMITS = {
     VIP_UNIT: 16 * 1024,
     "nx-network-observer.service": 16 * 1024,
     "observer.example.json": 64 * 1024,
+    "SHA256SUMS.sig": 1024,
 }
 PRIVATE_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
@@ -174,7 +178,7 @@ def parse_arguments():
         argv = [os.fsdecode(value) for value in options.read().split(b"\0")[:-1]]
     parser = InstallArgumentParser(prog="install.sh", allow_abbrev=False)
     parser.add_argument("--method", choices=("script",), default="script")
-    parser.add_argument("--version", metavar="TAG", help="release tag, such as v0.1.6")
+    parser.add_argument("--version", metavar="TAG", help="release tag, such as v0.1.7")
     parser.add_argument("--binary-file", metavar="ARCHIVE", help="install a local release archive")
     parser.add_argument("--sha256", metavar="DIGEST", help="trusted SHA-256 of the release archive")
     parser.add_argument("--opt", action="append", default=[], metavar="KEY=VALUE", help="NX wizard option")
@@ -195,7 +199,7 @@ def parse_arguments():
     if args.purge and not args.uninstall:
         raise InstallError("--purge requires --uninstall")
     if args.version is not None and not TAG.fullmatch(args.version):
-        raise InstallError("Use a release tag such as v0.1.6")
+        raise InstallError("Use a release tag, such as v0.1.7")
     if args.sha256 is not None and not DIGEST.fullmatch(args.sha256):
         raise InstallError("Expected a 64-character SHA-256 digest")
     if args.binary_file and not args.sha256:
@@ -263,29 +267,35 @@ def checksum_entries(raw):
     return checksums
 
 
-def signed_checksum(stage, archive_name):
-    sums = (stage / "SHA256SUMS").read_bytes()
+def authenticated_checksums(directory):
+    sums = (directory / "SHA256SUMS").read_bytes()
     try:
-        signature = base64.b64decode((stage / "SHA256SUMS.sig").read_bytes().strip(), validate=True)
+        signature = base64.b64decode((directory / "SHA256SUMS.sig").read_bytes().strip(), validate=True)
     except ValueError as exc:
         raise InstallError("Invalid release checksum signature") from exc
     if len(signature) != 64:
         raise InstallError("Invalid release checksum signature")
-    public = stage / "developer-public-key.der"
-    # RFC 8410 SubjectPublicKeyInfo prefix for an Ed25519 public key.
-    public.write_bytes(bytes.fromhex("302a300506032b6570032100") + base64.b64decode(RELEASE_PUBLIC_KEY))
-    data = stage / "signed-checksums"
-    data.write_bytes(b"nx-addon SHA256SUMS v1\n" + sums)
-    signature_file = stage / "release-signature"
-    signature_file.write_bytes(signature)
-    result = subprocess.run(
-        ["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
-         "-inkey", public, "-in", data, "-sigfile", signature_file],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    with tempfile.TemporaryDirectory(prefix="nx-network-signature-") as stage:
+        directory = Path(stage)
+        public = directory / "public-key.der"
+        # RFC 8410 SubjectPublicKeyInfo prefix for an Ed25519 public key.
+        public.write_bytes(bytes.fromhex("302a300506032b6570032100") + base64.b64decode(RELEASE_PUBLIC_KEY))
+        data = directory / "signed-checksums"
+        data.write_bytes(b"nx-addon SHA256SUMS v1\n" + sums)
+        signature_file = directory / "signature"
+        signature_file.write_bytes(signature)
+        result = subprocess.run(
+            ["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-keyform", "DER",
+             "-inkey", public, "-in", data, "-sigfile", signature_file],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
     if result.returncode != 0:
         raise InstallError("Release checksum signature did not match the pinned developer key")
-    expected = checksum_entries(sums).get(archive_name)
+    return checksum_entries(sums)
+
+
+def signed_checksum(stage, archive_name):
+    expected = authenticated_checksums(stage).get(archive_name)
     if expected is None:
         raise InstallError("SHA256SUMS is missing the package checksum")
     return expected
@@ -355,9 +365,10 @@ def stage_release(args, base, stage, arch, *, allow_dependency_install=True):
 def verify_package(package, version):
     sums = package / "SHA256SUMS"
     if sums.exists():
-        checksums = checksum_entries(sums.read_bytes())
+        checksums = (authenticated_checksums(package) if (package / "SHA256SUMS.sig").exists()
+                     else checksum_entries(sums.read_bytes()))
         expected_files = LIMITS.keys() - {"SHA256SUMS"}
-        expected_files |= {name for name in OPTIONAL_LIMITS if (package / name).exists()}
+        expected_files |= {name for name in OPTIONAL_LIMITS if name != "SHA256SUMS.sig" and (package / name).exists()}
         if checksums.keys() != expected_files:
             raise InstallError("The package checksums do not cover the expected files")
         for name, digest in checksums.items():
@@ -822,6 +833,49 @@ def bootstrap_pending():
     return state.get("phase") == "preparing"
 
 
+def update_replica(package, stage, version):
+    if not present(HA_RECEIPT):
+        return
+    role = json.loads(inspect_file(HA_RECEIPT, 32768, private=True, contents=True)).get("replica")
+    if role is True:
+        return
+    if role is not False:
+        raise InstallError("Invalid paired installation state")
+    current = run(BINARY_PATH, "version", capture_output=True, text=True).stdout.strip()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", current) or tuple(map(int, current.split("."))) < (0, 1, 7):
+        raise InstallError("Prepare both nodes with the managed update helper before updating the pair")
+    if not (package / "SHA256SUMS.sig").is_file():
+        raise InstallError("A paired update requires signed package checksums")
+    tag = version or "v" + json.loads((package / "nx-addon.json").read_bytes())["version"]
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}[os.uname().machine]
+    name = f"{ACCOUNT}-linux-{arch}"
+    archive = stage / (name + ".tar.gz")
+    if not archive.exists():
+        files = authenticated_checksums(package).keys() | {"SHA256SUMS", "SHA256SUMS.sig"}
+        with tarfile.open(archive, "w:gz", format=tarfile.USTAR_FORMAT) as output:
+            for filename in sorted(files):
+                output.add(package / filename, arcname=name + "/" + filename, recursive=False)
+    print(f"Updating standby to {tag} before restarting the main addon.", flush=True)
+    with archive.open("rb") as payload:
+        run("runuser", "-u", ACCOUNT, "--", BINARY_PATH, "replica-update", "--config", CONFIG,
+            "--version", tag, stdin=payload, timeout=280)
+
+
+def wait_for_vip_listener(address):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        pid = run("systemctl", "show", "--property=MainPID", "--value", VIP_UNIT,
+                  capture_output=True, text=True, timeout=5).stdout.strip()
+        if pid.isdecimal() and pid != "0":
+            sockets = run("ss", "-Hlnpt", capture_output=True, text=True, timeout=5).stdout
+            for row in sockets.splitlines():
+                fields = row.split()
+                if len(fields) >= 5 and fields[3] == address and re.search(r"\bpid=" + pid + r"[,)]", row):
+                    return
+        time.sleep(0.25)
+    raise InstallError("VIP gateway listener did not recover after the update")
+
+
 def remove_controller(purge):
     installed = UNIT_PATH.exists()
     if installed and b"ExecStart=/usr/local/sbin/nx-network-admin\n" not in read_private(UNIT_PATH):
@@ -861,6 +915,8 @@ def remove_controller(purge):
 
 def install_controller(args, stage, package, preflight):
     trusted_directory(CONFIG_DIR, 0)
+    if (package / "SHA256SUMS.sig").is_file():
+        dependencies("openssl", allow_install=preflight is not None and preflight[0] == "fresh")
     binary = verify_package(package, args.version)
     provision_mihomo = False
     resume_bootstrap = False
@@ -921,6 +977,16 @@ def install_controller(args, stage, package, preflight):
         updates[ENVIRONMENT] = (env, 0o600)
     if preflight is not None and local_install_preflight() != preflight:
         raise InstallError("The local Mihomo installation or host policy changed during preflight")
+    vip_address = None
+    if present(VIP_UNIT_PATH):
+        if b"ExecStart=/usr/local/sbin/nx-network-admin vip-gateway " not in read_private(VIP_UNIT_PATH):
+            raise InstallError("The VIP systemd unit is not an NX Network Admin installation")
+        if subprocess.run(["systemctl", "is-active", "--quiet", VIP_UNIT]).returncode == 0:
+            run(binary, "vip-gateway", "--check", "--config", VIP_CONFIG, stdin=subprocess.DEVNULL)
+            vip_address = json.loads(inspect_file(VIP_CONFIG, 65536, contents=True))["listen"]
+            updates[VIP_UNIT_PATH] = ((package / VIP_UNIT).read_bytes(), 0o644)
+    if have_config and not args.controller_only:
+        update_replica(package, stage, args.version)
     if not args.controller_only:
         run(package / "install-host.sh", "--mode", "local", *helper_options,
             stdin=subprocess.DEVNULL, umask=0o022)
@@ -964,6 +1030,9 @@ def install_controller(args, stage, package, preflight):
         run("systemctl", "enable", UNIT)
         run("systemctl", "restart", UNIT)
         health(config, tls_name)
+        if vip_address:
+            run("systemctl", "restart", VIP_UNIT)
+            wait_for_vip_listener(vip_address)
         fresh_bootstrap = (provision_mihomo and not have_config and not existing_wireguard()
                            and policy.get("bootstrap", {}).get("allow_setup") is True)
         if fresh_bootstrap or resume_bootstrap:
@@ -983,6 +1052,9 @@ def install_controller(args, stage, package, preflight):
         run("systemctl", "daemon-reload")
         if active:
             run("systemctl", "start", UNIT)
+        if vip_address:
+            run("systemctl", "restart", VIP_UNIT)
+            wait_for_vip_listener(vip_address)
         if mihomo_receipt:
             try:
                 host_request("mihomo.rollback", {"token": mihomo_receipt})

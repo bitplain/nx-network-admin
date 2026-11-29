@@ -143,7 +143,7 @@ func (buf *boundedOutput) Write(p []byte) (int, error) {
 
 func callAgent(ctx context.Context, h host, op string, args map[string]any, dest any) error {
 	limit := 18 * time.Second
-	if op == "mihomo.install.apply" || op == "cluster.mihomo.import" {
+	if op == "mihomo.install.apply" || op == "cluster.mihomo.import" || op == "cluster.update.install" {
 		limit = 4 * time.Minute
 	} else if op == "cluster.ha.rollback" {
 		limit = 45 * time.Second
