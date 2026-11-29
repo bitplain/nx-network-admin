@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+cd "$base"
+mkdir -p dist
+stage=$(mktemp -d dist/build.XXXXXXXX)
+trap 'rm -rf "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+if command -v sha256sum >/dev/null 2>&1; then
+    checksum() { sha256sum "$@"; }
+else
+    checksum() { shasum -a 256 "$@"; }
+fi
+
+release="$stage/release"
+mkdir "$release"
+cp install.sh nx-addon.json "$release/"
+for arch in amd64 arm64; do
+    name="nx-network-admin-linux-$arch"
+    package="$stage/$name"
+    mkdir -p "$package/host"
+    CGO_ENABLED=0 GOOS=linux GOARCH="$arch" "${GO:-go}" build -trimpath -buildvcs=false -o "$package/nx-network-admin" .
+    cp nx-addon.json nx-network-admin.service install.sh install-host.sh README.md LICENSE THIRD_PARTY_NOTICES.txt "$package/"
+    cp host/*.py "$package/host/"
+    (
+        cd "$package"
+        checksum nx-network-admin nx-addon.json nx-network-admin.service install.sh install-host.sh README.md LICENSE THIRD_PARTY_NOTICES.txt host/*.py >SHA256SUMS
+    )
+    COPYFILE_DISABLE=1 tar --format=ustar -czf "$release/$name.tar.gz" -C "$stage" "$name"
+done
+(
+    cd "$release"
+    checksum install.sh nx-addon.json nx-network-admin-linux-amd64.tar.gz nx-network-admin-linux-arm64.tar.gz >SHA256SUMS
+)
+# The previous detached signature covers the previous bytes only.
+rm -f dist/SHA256SUMS.sig
+mv "$release"/* dist/

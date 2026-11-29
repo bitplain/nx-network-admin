@@ -1,0 +1,1222 @@
+"use strict";
+
+const get = (id) => document.getElementById(id);
+const sections = {
+  wireguard: "WireGuard",
+  mihomo: "Mihomo",
+  jobs: "Журнал операций",
+};
+const operations = {
+  "wg.peer": "Выдать профиль WireGuard",
+  "wg.interface": "Создать интерфейс WireGuard",
+  "mihomo.install": "Установить Mihomo",
+  "mihomo.rules": "Изменить правила Mihomo",
+  "mihomo.subscription": "Управление VPN-подписками",
+};
+const subscriptionActions = {
+  upsert: "Сохранить VPN-подписку",
+  delete: "Удалить VPN-подписку",
+  refresh: "Обновить VPN-подписку",
+  route: "Изменить маршрут",
+};
+const subscriptionRoutes = {
+  direct: "Напрямую",
+  vpn: "Через VPN",
+};
+const subscriptionNamePattern = "[A-Za-z0-9][A-Za-z0-9_.\\-]{0,63}";
+const subscriptionName = new RegExp("^" + subscriptionNamePattern + "$");
+const statuses = {
+  done: ["Применено", "ok"],
+  rolled_back: ["Откат выполнен", "warn"],
+  rollback_failed: ["Ошибка отката", "error"],
+  failed: ["Ошибка", "error"],
+  unknown: ["Требуется проверка", "warn"],
+  applying: ["Применяется", "warn"],
+  rolling_back: ["Откатывается", "warn"],
+};
+const dateTime = new Intl.DateTimeFormat("ru-RU", { dateStyle: "medium", timeStyle: "short" });
+const shortTime = new Intl.DateTimeFormat("ru-RU", { timeStyle: "short" });
+const number = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
+const state = {
+  hosts: [],
+  cluster: null,
+  inventory: new Map(),
+  jobs: [],
+  loading: false,
+  loaded: false,
+  jobsLoaded: false,
+  jobError: "",
+  operation: "",
+  plan: null,
+  receipt: null,
+  probePending: false,
+  editorPending: false,
+  rollbackPending: false,
+};
+const missing = "—";
+
+function element(tag, className, value) {
+  const item = document.createElement(tag);
+  if (className) item.className = className;
+  if (value !== undefined) item.textContent = String(value);
+  return item;
+}
+
+function button(label, action, className = "button quiet compact") {
+  const item = element("button", className, label);
+  item.type = "button";
+  item.addEventListener("click", action);
+  return item;
+}
+
+function tag(label, tone = "") {
+  return element("span", tone ? "tag " + tone : "tag", label);
+}
+
+function empty(message) {
+  return element("p", "empty", message);
+}
+
+function notice(id, message = "") {
+  const item = get(id);
+  item.textContent = message;
+  item.hidden = !message;
+}
+
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function api(path, body) {
+  const headers = { Accept: "application/json" };
+  const options = { headers, credentials: "same-origin", cache: "no-store" };
+  if (body !== undefined) {
+    options.method = "POST";
+    headers["Content-Type"] = "application/json";
+    headers["X-NX-Network-Admin"] = "1";
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
+  if (response.status === 401) throw new Error("Требуется вход в панель.");
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = typeof data?.error === "string" ? data.error : "";
+    throw new Error(detail || "Запрос завершился ошибкой (HTTP " + response.status + ").");
+  }
+  if (!data || typeof data !== "object") throw new Error("Ответ сервера не удалось прочитать.");
+  return data;
+}
+
+function values(items) {
+  return Array.isArray(items) ? items : [];
+}
+
+function subscriptionPublicText(value) {
+  return typeof value === "string" && !/:\/\//u.test(value) ? value : "";
+}
+
+function subscriptionInventory(data) {
+  if (!data.mihomo) return data;
+  data.mihomo.subscriptions = values(data.mihomo.subscriptions)
+    .filter((item) => typeof item?.name === "string" && subscriptionName.test(item.name))
+    .map(({ name, exits, exit_count }) => ({
+      name,
+      exits: values(exits).map(subscriptionPublicText).filter(Boolean),
+      exit_count: Number.isInteger(exit_count) && exit_count >= 0 ? exit_count : null,
+    }));
+  return data;
+}
+
+function publicJob(job) {
+  if (job.kind !== "mihomo.subscription") return job;
+  const { id, kind, status, created_at, summary, detail, rollbackable } = job;
+  return {
+    id, kind, created_at, rollbackable,
+    status: Object.hasOwn(statuses, status) ? status : "unknown",
+    summary: subscriptionPublicText(summary) || operations[kind],
+    detail: subscriptionPublicText(detail),
+  };
+}
+
+function inventory(host) {
+  return state.inventory.get(host) || {};
+}
+
+function hostName(id) {
+  return state.hosts.find((host) => host.id === id)?.label || id || missing;
+}
+
+function splitList(value) {
+  return String(value || "").split(/[\s,]+/u).filter(Boolean);
+}
+
+function splitRules(value) {
+  return String(value || "").split(/\r?\n/u).map((rule) => rule.trim()).filter(Boolean);
+}
+
+function formatDate(value, formatter = dateTime) {
+  if (value === undefined || value === null || value === "" || value === 0 || value === "0") return missing;
+  let date = new Date(value);
+  if (typeof value === "number" || /^\d+$/u.test(String(value))) {
+    const epoch = Number(value);
+    date = new Date(epoch < 1e12 ? epoch * 1000 : epoch);
+  }
+  return Number.isFinite(date.valueOf()) ? formatter.format(date) : missing;
+}
+
+function formatBytes(value) {
+  const bytes = Number(value);
+  if (value == null || value === "" || !Number.isFinite(bytes) || bytes < 0) return missing;
+  const scale = ["Б", "КиБ", "МиБ", "ГиБ", "ТиБ", "ПиБ"];
+  const index = bytes ? Math.min(Math.max(0, Math.floor(Math.log(bytes) / Math.log(1024))), scale.length - 1) : 0;
+  return number.format(bytes / 1024 ** index) + " " + scale[index];
+}
+
+function formatScalar(value) {
+  if (value === null || value === undefined || value === "") return missing;
+  if (typeof value === "boolean") return value ? "Да" : "Нет";
+  if (Array.isArray(value) && value.every((item) => typeof item !== "object")) return value.join(", ") || missing;
+  if (typeof value === "object") return JSON.stringify(value, null, 2);
+  return String(value);
+}
+
+function selectOptions(select, choices, first) {
+  const previous = select.value;
+  select.replaceChildren();
+  if (first) select.append(new Option(first, ""));
+  for (const [value, label] of choices) select.append(new Option(label, value));
+  if ([...select.options].some((option) => option.value === previous)) select.value = previous;
+}
+
+function renderShell() {
+  const hash = location.hash.slice(1);
+  if (hash === "main") return;
+  const section = Object.hasOwn(sections, hash) ? hash : "wireguard";
+  for (const [name, label] of Object.entries(sections)) {
+    const selected = section === name;
+    get("view-" + name).hidden = !selected;
+    const link = document.querySelector('[data-section="' + name + '"]');
+    if (selected) {
+      link.setAttribute("aria-current", "page");
+      get("location-label").textContent = label;
+      document.title = label + " · NX Network Admin";
+    } else {
+      link.removeAttribute("aria-current");
+    }
+  }
+}
+
+function renderHosts() {
+  const items = state.hosts.map((host) => {
+    const data = inventory(host.id);
+    const wireguard = data.wireguard;
+    const card = element("article", wireguard ? "host-card" : "host-card unavailable");
+    const head = element("div", "host-head");
+    head.append(element("h3", "", host.label || host.id));
+    if (wireguard?.vip_owner === true || wireguard?.vip_owner === host.id) head.append(tag("Владелец VIP", "ok"));
+    if (!wireguard && state.loaded) head.append(tag("WireGuard недоступен", "warn"));
+    card.append(head);
+
+    const caption = element("div", "host-caption");
+    if (host.kind) caption.append(element("span", "mono", host.kind));
+    const interfaces = values(wireguard?.interfaces);
+    for (const device of interfaces) {
+      const details = element("details", "host-interface");
+      details.append(element("summary", "mono", device.name || missing));
+      const fields = element("div", "interface-detail");
+      fields.append(element("p", "", "Адреса " + formatScalar(device.addresses)));
+      fields.append(element("p", "", "UDP-порт " + formatScalar(device.port)));
+      if (device.public_key) fields.append(element("p", "mono", device.public_key));
+      if (device.revision) fields.append(element("p", "mono", "rev " + device.revision));
+      details.append(fields);
+      caption.append(details);
+    }
+    if (wireguard && !interfaces.length) caption.append(element("span", "", "Интерфейсов нет"));
+    if (data.error || data.wireguard_error) caption.append(element("span", "", data.error || data.wireguard_error));
+    card.append(caption);
+    return card;
+  });
+  get("host-strip").replaceChildren(...(items.length ? items : [empty(state.loaded ? "В реестре нет подключённых узлов." : "Загрузка узлов…")]));
+}
+
+function peerRows() {
+  const peers = new Map();
+  for (const host of state.hosts) {
+    for (const device of values(inventory(host.id).wireguard?.interfaces)) {
+      for (const peer of values(device.peers)) {
+        if (!peer.public_key) continue;
+        const id = device.name + "\u0000" + peer.public_key;
+        if (!peers.has(id)) {
+          peers.set(id, {
+            interface: device.name,
+            publicKey: peer.public_key,
+            names: new Set(),
+            addresses: new Set(),
+            nodes: new Map(),
+          });
+        }
+        const row = peers.get(id);
+        if (peer.name) row.names.add(peer.name);
+        for (const address of values(peer.allowed_ips)) row.addresses.add(address);
+        row.nodes.set(host.id, peer);
+      }
+    }
+  }
+  return [...peers.values()].sort((a, b) => {
+    const left = [...a.names][0] || [...a.addresses][0] || a.publicKey;
+    const right = [...b.names][0] || [...b.addresses][0] || b.publicKey;
+    return left.localeCompare(right, "ru", { numeric: true });
+  });
+}
+
+function makeTable(headers, label) {
+  const scroll = element("div", "table-scroll");
+  scroll.tabIndex = 0;
+  scroll.setAttribute("role", "region");
+  scroll.setAttribute("aria-label", label);
+  const table = element("table");
+  const head = table.createTHead().insertRow();
+  for (const text of headers) {
+    const cell = element("th", "", text);
+    cell.scope = "col";
+    head.append(cell);
+  }
+  scroll.append(table);
+  return [scroll, table.createTBody()];
+}
+
+function nodeCell(host, row) {
+  const cell = element("td", "node-cell");
+  const wireguard = inventory(host.id).wireguard;
+  const device = values(wireguard?.interfaces).find((item) => item.name === row.interface);
+  const peer = row.nodes.get(host.id);
+  if (!device || !peer) {
+    cell.append(tag(!wireguard ? "Нет данных" : device ? "Клиент отсутствует" : "Нет интерфейса"));
+    return cell;
+  }
+
+  const flags = element("div", "node-line");
+  flags.append(tag(peer.configured ? "В конфиге" : "Вне конфига", peer.configured ? "ok" : "warn"));
+  flags.append(tag(peer.runtime ? "В runtime" : "Вне runtime", peer.runtime ? "ok" : peer.configured ? "warn" : ""));
+  cell.append(flags);
+  if (peer.runtime) {
+    const details = element("div", "node-details");
+    details.append(element("span", "", "Handshake " + formatDate(peer.handshake)));
+    details.append(element("span", "mono", "↓ " + formatBytes(peer.rx) + " · ↑ " + formatBytes(peer.tx)));
+    cell.append(details);
+  }
+  return cell;
+}
+
+function renderPeers() {
+  const filter = get("interface-filter");
+  const interfaces = new Set(state.hosts.flatMap((host) => values(inventory(host.id).wireguard?.interfaces).map((device) => device.name)));
+  interfaces.delete(undefined);
+  selectOptions(filter, [...interfaces].sort().map((name) => [name, name]), "Все");
+  const query = get("peer-search").value.trim().toLocaleLowerCase("ru");
+  const all = peerRows();
+  const filtered = all.filter((row) => {
+    if (filter.value && filter.value !== row.interface) return false;
+    return !query || [row.publicKey, ...row.names, ...row.addresses].some((value) => value.toLocaleLowerCase("ru").includes(query));
+  });
+
+  get("peer-meta").textContent = state.loaded ? "Показано " + filtered.length + " из " + all.length : "Загрузка состояния узлов…";
+  if (!filtered.length) {
+    const message = !state.loaded ? "Получаем данные WireGuard…" : all.length ? "По выбранным фильтрам клиентов нет." : "Данные о клиентах отсутствуют.";
+    get("peers").replaceChildren(empty(message));
+    return;
+  }
+
+  const [scroll, body] = makeTable(["Клиент / публичный ключ", "Allowed IPs", "Интерфейс", ...state.hosts.map((host) => host.label || host.id)], "Состояние клиентов WireGuard по узлам");
+  for (const peer of filtered) {
+    const row = body.insertRow();
+    const identity = element("td", "peer-cell");
+    identity.append(element("span", "peer-title", [...peer.names].join(" / ") || "Без имени"));
+    identity.append(element("code", "peer-key", peer.publicKey));
+    const addresses = element("td", "address-cell");
+    for (const address of peer.addresses) addresses.append(element("code", "", address));
+    if (!peer.addresses.size) addresses.textContent = missing;
+    const device = element("td");
+    device.append(element("code", "", peer.interface));
+    row.append(identity, addresses, device, ...state.hosts.map((host) => nodeCell(host, peer)));
+  }
+  get("peers").replaceChildren(scroll);
+}
+
+function renderSubscriptions(host, mihomo) {
+  const section = element("section", "subscriptions");
+  const head = element("header", "subscription-header");
+  const info = element("div");
+  info.append(element("h3", "", "VPN-подписки"));
+  const managed = mihomo.subscriptions_managed === true;
+  const subscriptions = values(mihomo.subscriptions);
+  const actions = element("div", "actions");
+  if (managed && Object.hasOwn(subscriptionRoutes, mihomo.route)) {
+    const route = element("p", "subscription-route");
+    route.append(element("span", "muted", "Маршрут управляемых правил"), tag(subscriptionRoutes[mihomo.route], mihomo.route === "vpn" ? "ok" : ""));
+    info.append(route);
+  }
+  if (managed) {
+    if (subscriptions.length) actions.append(button("Изменить маршрут", () => openOperation("mihomo.subscription", host.id, { action: "route" })));
+    actions.append(button("Добавить подписку", () => openOperation("mihomo.subscription", host.id, { action: "upsert" }), "button primary compact"));
+  } else {
+    info.append(element("p", "muted", "Изменения доступны для установок под управлением NX Network Admin."));
+  }
+  head.append(info, actions);
+  section.append(head);
+
+  if (!subscriptions.length) {
+    section.append(element("p", "subscription-empty muted", "Подключённых подписок нет."));
+    return section;
+  }
+  const list = element("ul", "subscription-list");
+  for (const item of subscriptions) {
+    const row = element("li", "subscription-row");
+    const description = element("div");
+    description.append(element("strong", "mono", item.name));
+    const count = item.exit_count ?? (item.exits.length || null);
+    const caption = count === null ? "Выходы" : "Выходы · " + count;
+    if (item.exits.length) {
+      const details = element("details", "subscription-exits");
+      const exits = element("ul");
+      for (const exit of item.exits) exits.append(element("li", "", exit));
+      details.append(element("summary", "", caption), exits);
+      if (count > item.exits.length) details.append(element("p", "", "Показано " + item.exits.length + " из " + count));
+      description.append(details);
+    } else if (count !== null) {
+      description.append(element("p", "muted", caption));
+    }
+    row.append(description);
+    if (managed) {
+      const rowActions = element("div", "actions");
+      for (const [action, label] of [["refresh", "Обновить"], ["upsert", "Заменить ссылку"], ["delete", "Удалить"]]) {
+        const control = button(label, () => openOperation("mihomo.subscription", host.id, { action, name: item.name }));
+        const target = action === "upsert" ? " подписки " : " подписку ";
+        control.setAttribute("aria-label", label + target + item.name);
+        rowActions.append(control);
+      }
+      row.append(rowActions);
+    }
+    list.append(row);
+  }
+  section.append(list);
+  return section;
+}
+
+function renderMihomo() {
+  const nodes = state.hosts.map((host) => {
+    const data = inventory(host.id);
+    const mihomo = data.mihomo;
+    const article = element("article", "mihomo-card");
+    const head = element("header", "mihomo-card-header");
+    const title = element("div");
+    title.append(element("h2", "", host.label || host.id));
+    if (mihomo?.installed && mihomo.version) title.append(element("p", "mono", mihomo.version));
+    head.append(title);
+    if (!mihomo) head.append(tag("Нет данных", "warn"));
+    else head.append(mihomo.installed ? tag("Установлен", "ok") : tag("Не установлен"));
+    article.append(head);
+    if (mihomo?.installed) article.append(renderSubscriptions(host, mihomo));
+
+    const providers = values(mihomo?.providers);
+    if (!providers.length) {
+      const message = data.error || data.mihomo_error || (mihomo?.installed ? "Поставщики правил отсутствуют." : "Сведения о поставщиках правил недоступны.");
+      article.append(empty(message));
+      return article;
+    }
+    const [scroll, body] = makeTable(["Поставщик правил", "Группа", "Ревизия", "Последняя проверка", "Действия"], "Поставщики Mihomo, " + hostName(host.id));
+    for (const provider of providers) {
+      const row = body.insertRow();
+      const name = element("td", "provider-cell");
+      if (Array.isArray(provider.rules)) {
+        const detail = element("details");
+        detail.append(element("summary", "", provider.name));
+        detail.append(element("pre", "", provider.rules.map(formatScalar).join("\n") || "Нет правил"));
+        name.append(detail);
+      } else {
+        name.textContent = provider.name;
+      }
+      const actions = element("td");
+      const actionGroup = element("div", "actions");
+      if (provider.editable !== false && Array.isArray(provider.rules)) {
+        actionGroup.append(button("Изменить", () => openOperation("mihomo.rules", host.id, provider)));
+      }
+      actionGroup.append(button("Проверить", () => openProbe(host.id, provider.name)));
+      actions.append(actionGroup);
+      row.append(name, element("td", "", provider.group || missing), element("td", "mono", provider.revision || missing), element("td", "", formatDate(provider.checked_at)), actions);
+    }
+    article.append(scroll);
+    return article;
+  });
+  get("mihomo-hosts").replaceChildren(...(nodes.length ? nodes : [empty(state.loaded ? "В реестре нет подключённых узлов." : "Загрузка узлов…")]));
+}
+
+function statusTag(status) {
+  const [label, tone] = Object.hasOwn(statuses, status) ? statuses[status] : [status || missing, ""];
+  return tag(label, tone);
+}
+
+function renderJobs() {
+  const jobs = [...state.jobs].sort((a, b) => (Date.parse(b.created_at) || Number(b.created_at) || 0) - (Date.parse(a.created_at) || Number(a.created_at) || 0));
+  get("job-meta").textContent = state.jobsLoaded ? "Записей " + jobs.length : "Загрузка журнала…";
+  if (state.jobError || !jobs.length) {
+    get("jobs").replaceChildren(empty(state.jobError || (state.jobsLoaded ? "Операций пока нет." : "Получаем журнал…")));
+    return;
+  }
+
+  const [scroll, body] = makeTable(["Операция", "Создана", "Состояние", "Подтверждение"], "Журнал операций");
+  for (const job of jobs) {
+    const row = body.insertRow();
+    const summary = element("td", "job-summary");
+    summary.append(element("p", "peer-title", operations[job.kind] || job.kind || job.id));
+    if (job.summary) summary.append(element("p", "muted", formatScalar(job.summary)));
+    const status = element("td");
+    status.append(statusTag(job.status));
+    const action = element("td");
+    action.append(button("Открыть", () => openReceipt(job)));
+    row.append(summary, element("td", "", formatDate(job.created_at)), status, action);
+  }
+  get("jobs").replaceChildren(scroll);
+}
+
+function renderActions() {
+  for (const action of document.querySelectorAll("[data-operation]")) {
+    action.disabled = targetChoices(action.dataset.operation).length === 0;
+  }
+  get("open-probe").disabled = probeHosts().length === 0;
+}
+
+async function refresh() {
+  if (state.loading) return;
+  state.loading = true;
+  get("refresh").disabled = true;
+  get("sync-state").textContent = "Обновление…";
+  notice("main-error");
+
+  await Promise.all([
+    (async () => {
+      try {
+        const data = await api("/api/hosts");
+        const hosts = values(data.hosts).filter((host) => typeof host?.id === "string" && host.id);
+        const entries = await Promise.all(hosts.map(async (host) => {
+          try {
+            return [host.id, subscriptionInventory(await api("/api/hosts/" + encodeURIComponent(host.id) + "/inventory"))];
+          } catch (error) {
+            return [host.id, { error: errorText(error) }];
+          }
+        }));
+        state.hosts = hosts;
+        state.cluster = values(data.cluster?.hosts).length === 2 && typeof data.cluster?.interface === "string" ? data.cluster : null;
+        state.inventory = new Map(entries);
+      } catch (error) {
+        state.hosts = [];
+        state.cluster = null;
+        state.inventory.clear();
+        notice("main-error", "Не удалось получить список узлов. " + errorText(error));
+      } finally {
+        state.loaded = true;
+        renderHosts();
+        renderPeers();
+        renderMihomo();
+        renderActions();
+      }
+    })(),
+    (async () => {
+      try {
+        state.jobs = values((await api("/api/jobs")).jobs).map(publicJob);
+        state.jobError = "";
+      } catch (error) {
+        state.jobError = "Не удалось получить журнал. " + errorText(error);
+      } finally {
+        state.jobsLoaded = true;
+        renderJobs();
+      }
+    })(),
+  ]).finally(() => {
+    state.loading = false;
+    get("refresh").disabled = false;
+    const unavailable = [...state.inventory.values()].some((data) => data.error || data.wireguard_error || data.mihomo_error);
+    const incomplete = !get("main-error").hidden || state.jobError || unavailable;
+    get("sync-state").textContent = incomplete ? "Есть ошибки обновления" : "Обновлено в " + formatDate(Date.now(), shortTime);
+  });
+}
+
+function eligibleHosts(kind) {
+  return state.hosts.filter(({ id, kind: hostKind }) => {
+    const data = inventory(id);
+    switch (kind) {
+      case "wg.peer": return values(data.wireguard?.interfaces).length > 0;
+      case "wg.interface": return hostKind === "apu" && Boolean(data.wireguard);
+      case "mihomo.install": return data.mihomo?.installed === false;
+      case "mihomo.rules": return data.mihomo?.installed === true;
+      case "mihomo.subscription": return data.mihomo?.installed === true && data.mihomo.subscriptions_managed === true;
+      default: return false;
+    }
+  });
+}
+
+function textField(settings) {
+  const { name, label, help, full, value, ...attributes } = settings;
+  const field = element("label", full ? "span-all" : "");
+  const title = element("span", "", label);
+  const control = element("input");
+  control.name = name;
+  control.spellcheck = false;
+  control.autocomplete = "off";
+  control.setAttribute("autocapitalize", "off");
+  for (const [key, setting] of Object.entries(attributes)) control[key] = setting;
+  if (value !== undefined) control.value = value;
+  if (control.id) {
+    title.id = control.id + "-label";
+    control.setAttribute("aria-labelledby", title.id);
+  }
+  field.append(title, control);
+  if (help) {
+    const hint = element("span", "help", help);
+    if (control.id) {
+      hint.id = control.id + "-help";
+      control.setAttribute("aria-describedby", hint.id);
+    }
+    field.append(hint);
+  }
+  return field;
+}
+
+function checkedHosts() {
+  const selected = get("target-options").querySelector("input:checked");
+  return selected ? selected.value.split(",") : [];
+}
+
+function peerInterfaces(hosts) {
+  const { cluster } = state;
+  if (hosts.length === 2) return [cluster.interface];
+  return values(inventory(hosts[0]).wireguard?.interfaces).map((device) => device.name)
+    .filter((name) => !cluster?.hosts.includes(hosts[0]) || name !== cluster.interface);
+}
+
+function targetChoices(kind, id = "", provider = null) {
+  const hosts = eligibleHosts(kind);
+  const single = hosts.filter((host) => (!id || host.id === id) &&
+    (kind !== "wg.peer" || peerInterfaces([host.id]).length));
+  const choices = single.map((host) => ({ ids: [host.id], label: hostName(host.id) }));
+  const { cluster } = state;
+  if (!cluster || !cluster.hosts.every((hostId) => hosts.some((host) => host.id === hostId))) return choices;
+  const pair = { ids: cluster.hosts, label: "Пара HA · " + cluster.hosts.map(hostName).join(" / ") };
+  if (kind === "wg.peer" && cluster.hosts.every((hostId) => values(inventory(hostId).wireguard?.interfaces)
+    .some((device) => device.name === cluster.interface))) {
+    choices.unshift(pair);
+  }
+  if (kind === "mihomo.rules" && cluster.hosts.includes(id) && cluster.hosts.every((hostId) =>
+    values(inventory(hostId).mihomo?.providers).some((item) => item.name === provider?.name && item.editable !== false && Array.isArray(item.rules)))) {
+    choices.push(pair);
+  }
+  return choices;
+}
+
+function renderPlanInterfaces() {
+  const select = get("plan-interface");
+  if (!select) return;
+  const choices = peerInterfaces(checkedHosts());
+  selectOptions(select, choices.map((name) => [name, name]), "Выберите интерфейс");
+  const filter = get("interface-filter").value;
+  if (!select.value && choices.includes(filter)) select.value = filter;
+  if (!select.value && choices.length === 1) select.value = choices[0];
+}
+
+function peerFields() {
+  const field = element("label");
+  field.append(element("span", "", "Интерфейс"));
+  const select = element("select");
+  select.id = "plan-interface";
+  select.name = "interface";
+  select.required = true;
+  field.append(select);
+  return [
+    field,
+    textField({ name: "name", label: "Имя клиента", placeholder: "phone", maxLength: 32, pattern: "[a-z0-9][a-z0-9_\\-]{0,31}", help: "Строчные латинские буквы, цифры, дефис и подчёркивание.", required: true }),
+    textField({ name: "allowed_ips", label: "Адреса клиента", placeholder: "10.8.0.25/32", help: "Адреса через пробел или запятую.", required: true }),
+    textField({ name: "endpoint", label: "Публичный endpoint", placeholder: "vpn.example.com:51820", required: true }),
+    textField({ name: "client_routes", label: "Маршруты клиента", placeholder: "10.8.0.0/24", help: "Если пусто, используются подсети интерфейса." }),
+    textField({ name: "dns", label: "DNS клиента", placeholder: "10.8.0.1" }),
+  ];
+}
+
+function interfaceFields() {
+  return [
+    textField({ name: "interface", label: "Имя интерфейса", placeholder: "wg-nx1", maxLength: 15, pattern: "wg-nx[A-Za-z0-9_.\\-]{0,10}", required: true }),
+    textField({ name: "port", label: "UDP-порт", type: "number", min: 1024, max: 65535, required: true, placeholder: "51821" }),
+    textField({ name: "addresses", label: "Адреса узла", placeholder: "10.9.0.1/24", help: "Адреса через пробел или запятую.", full: true, required: true }),
+  ];
+}
+
+function ruleFields(rules) {
+  const group = element("fieldset", "span-all rule-fields");
+  group.append(element("legend", "", "Правила"));
+  group.append(element("p", "help", "Измените или удалите нужные строки. Порядок сохраняется."));
+  const rows = element("div", "rule-rows");
+  const add = button("Добавить правило", () => appendRule("").focus());
+
+  function updateLabels() {
+    [...rows.children].forEach((row, index) => {
+      const label = "правило " + (index + 1);
+      row.querySelector("input").setAttribute("aria-label", label);
+      row.querySelector("button").setAttribute("aria-label", "Удалить " + label);
+    });
+    add.disabled = rows.children.length >= 350;
+  }
+
+  function appendRule(value) {
+    const row = element("div", "rule-row");
+    const input = element("input", "mono");
+    input.name = "rule";
+    input.placeholder = "DOMAIN-SUFFIX,example.com";
+    input.value = value;
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    const remove = button("Удалить", () => {
+      const next = row.nextElementSibling || row.previousElementSibling;
+      row.remove();
+      updateLabels();
+      (next?.querySelector("input") || add).focus();
+    });
+    row.append(input, remove);
+    rows.append(row);
+    updateLabels();
+    return input;
+  }
+
+  for (const rule of rules) appendRule(rule);
+  group.append(rows, add);
+  return group;
+}
+
+function subscriptionFields(action, name, currentRoute) {
+  const hiddenAction = element("input");
+  hiddenAction.type = "hidden";
+  hiddenAction.name = "action";
+  hiddenAction.value = action;
+  const fields = [hiddenAction];
+  if (action !== "route") {
+    fields.push(textField({ id: "subscription-name", name: "name", label: "Имя подписки", value: name, readOnly: Boolean(name), placeholder: "vpn-main", maxLength: 64, pattern: subscriptionNamePattern, help: name ? "" : "Начните с латинской буквы или цифры. В имени также допустимы точка, дефис и подчёркивание.", full: true, required: true }));
+  }
+  if (action === "upsert") {
+    fields.push(textField({ id: "subscription-url", name: "url", label: "HTTPS-ссылка подписки", type: "password", autocomplete: "new-password", inputMode: "url", maxLength: 4096, help: "Поддерживаются YAML Mihomo/Clash и списки URI, в том числе в Base64. При повторном предпросмотре вставьте ссылку заново.", full: true, required: true }));
+  }
+  if (action === "upsert" || action === "route") {
+    const label = element("label", "span-all");
+    const title = element("span", "", "Маршрут управляемых правил");
+    title.id = "subscription-route-label";
+    const help = element("span", "help", "Через VPN идут соединения, совпавшие с управляемыми правилами этого узла. Остальной трафик идёт напрямую.");
+    help.id = "subscription-route-help";
+    const route = element("select");
+    route.name = "route";
+    route.setAttribute("aria-labelledby", title.id);
+    route.setAttribute("aria-describedby", help.id);
+    selectOptions(route, Object.entries(subscriptionRoutes), action === "upsert" ? "Сохранить текущий маршрут" : "");
+    if (action === "route" && Object.hasOwn(subscriptionRoutes, currentRoute)) route.value = currentRoute;
+    label.append(title, route, help);
+    fields.push(label);
+  }
+  return fields;
+}
+
+function openOperation(kind, id = "", details = null) {
+  const choices = targetChoices(kind, id, details);
+  if (!choices.length) return;
+  state.operation = kind;
+  state.plan = null;
+  const form = get("plan-form");
+  form.hidden = false;
+  get("plan-preview").hidden = true;
+  const subscription = kind === "mihomo.subscription";
+  get("editor-heading").textContent = subscription ? subscriptionActions[details.action] : operations[kind];
+  get("editor-context").textContent = kind.startsWith("wg.") ? "WireGuard" : "Mihomo";
+  const remove = subscription && details.action === "delete";
+  const applyButton = get("apply-plan");
+  applyButton.classList.toggle("primary", !remove);
+  applyButton.classList.toggle("dangerous", remove);
+  applyButton.dataset.label = remove ? "Подтвердить и удалить" : "Подтвердить и применить";
+  applyButton.textContent = applyButton.dataset.label;
+  notice("editor-error");
+  notice("apply-error");
+
+  const options = choices.map((choice, index) => {
+    const label = element("label");
+    const control = element("input");
+    control.name = "target";
+    control.type = "radio";
+    control.value = choice.ids.join(",");
+    control.checked = index === 0;
+    label.append(control, element("span", "", choice.label));
+    control.addEventListener("change", () => {
+      notice("editor-error");
+      renderPlanInterfaces();
+    });
+    return label;
+  });
+  get("target-options").replaceChildren(...options);
+
+  let fields = [];
+  if (kind === "wg.peer") fields = peerFields();
+  if (kind === "wg.interface") fields = interfaceFields();
+  if (kind === "mihomo.rules" && details) {
+    fields = [
+      textField({ name: "provider", label: "Поставщик правил", value: details.name, readOnly: true, full: true }),
+      ruleFields(values(details.rules)),
+    ];
+  }
+  if (subscription) fields = subscriptionFields(details.action, details.name, inventory(id).mihomo.route);
+  get("plan-fields").replaceChildren(...fields);
+  renderPlanInterfaces();
+  get("editor").showModal();
+}
+
+function readPlan() {
+  const kind = state.operation;
+  const input = new FormData(get("plan-form"));
+  const read = (name) => String(input.get(name) || "").trim();
+  const hosts = checkedHosts();
+  if (!hosts.length) throw new Error("Выберите хотя бы один узел.");
+  const plan = { kind, hosts };
+  if (kind.startsWith("wg.")) plan.interface = read("interface");
+  if (kind === "wg.peer") {
+    plan.name = read("name");
+    plan.allowed_ips = splitList(read("allowed_ips"));
+    plan.endpoint = read("endpoint");
+    plan.client_routes = splitList(read("client_routes"));
+    plan.dns = splitList(read("dns"));
+  }
+  if (kind === "wg.interface") {
+    plan.addresses = splitList(read("addresses"));
+    plan.port = Number(read("port"));
+  }
+  if (kind === "mihomo.rules") {
+    plan.provider = read("provider");
+    plan.rules = input.getAll("rule").flatMap(splitRules);
+  }
+  if (kind === "mihomo.subscription") {
+    plan.action = read("action");
+    if (plan.action !== "route") plan.name = read("name");
+    const route = read("route");
+    if (route) plan.route = route;
+    if (plan.action === "upsert") {
+      const url = read("url");
+      get("subscription-url").value = "";
+      const invalidURL = "Укажите HTTPS-ссылку без логина, пароля и фрагмента. Поддерживаются порты 443 и 8443.";
+      const parsedURL = URL.canParse(url) ? new URL(url) : null;
+      if (!parsedURL || !/^https:\/\/[^/?#]+/iu.test(url) || parsedURL.protocol !== "https:" || !["", "8443"].includes(parsedURL.port) ||
+          /^https:\/\/[^/?#]*@/iu.test(url) || /[\\#\s\u0000-\u001f\u007f]/u.test(url)) {
+        throw new Error(invalidURL);
+      }
+      plan.url = url;
+    }
+  }
+  return plan;
+}
+
+const labels = {
+  matched: "Правило совпало",
+  rule: "Правило",
+  rule_payload: "Поставщик",
+  rulePayload: "Поставщик",
+  proxy: "Прокси",
+  chains: "Цепочка",
+  chain: "Цепочка",
+  group: "Группа",
+  endpoint: "Endpoint",
+  hostname: "Домен",
+  domain: "Домен",
+  source_ip: "Исходный адрес",
+  source_port: "Исходный порт",
+  destination_ip: "Адрес назначения",
+  destination_port: "Порт назначения",
+  observed: "Соединение наблюдалось",
+  checked_at: "Проверка",
+  changed: "Изменено",
+  revision: "Ревизия",
+  revision_before: "Ревизия до",
+  revision_after: "Ревизия после",
+  summary: "Описание",
+  error: "Ошибка",
+  message: "Сообщение",
+  status: "Состояние",
+  interfaces: "Интерфейсы",
+  interface: "Интерфейс",
+  public_key: "Публичный ключ",
+  addresses: "Адреса",
+  allowed_ips: "Allowed IPs",
+  provider: "Поставщик правил",
+  rules: "Правила",
+  backup: "Резервная копия",
+  hosts: "Узлы",
+  action: "Действие",
+  added: "Добавлено",
+  removed: "Удалено",
+  version: "Версия",
+  asset: "Файл релиза",
+  sha256: "SHA-256",
+  already_installed: "Уже установлен",
+  proxy_port: "Порт прокси",
+  port: "UDP-порт",
+};
+
+function safeDetail(key, value) {
+  if (["private_key", "config", "qr", "profile", "preshared_key", "token", "secret"].includes(key)) return undefined;
+  if (Array.isArray(value)) return value.map((item) => safeDetail("", item));
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, safeDetail(name, item)]).filter(([, item]) => item !== undefined));
+}
+
+function detailList(data) {
+  const list = element("dl", "detail-list");
+  for (const [key, value] of data) {
+    if (value === undefined || value === null || value === "") continue;
+    const detail = element("dd");
+    detail.append(value instanceof Node ? value : document.createTextNode(formatScalar(value)));
+    list.append(element("dt", "", key), detail);
+  }
+  return list;
+}
+
+function detailBlock(input) {
+  const data = safeDetail("", input);
+  if (typeof data === "string") return element("p", "", data);
+  if (!data || typeof data !== "object") return element("p", "", formatScalar(data));
+  const list = detailList(Object.entries(data).map(([key, value]) => {
+    let display = value;
+    if (key === "status") display = statusTag(value);
+    if (key === "checked_at") display = formatDate(value);
+    if (["rules", "added", "removed"].includes(key) && Array.isArray(value)) {
+      display = element("pre", "", value.map(formatScalar).join("\n") || missing);
+    } else if (value && typeof value === "object" && (!Array.isArray(value) || value.some((item) => typeof item === "object"))) {
+      display = element("pre", "", JSON.stringify(value, null, 2));
+    }
+    return [Object.hasOwn(labels, key) ? labels[key] : key, display];
+  }));
+  return list.childElementCount ? list : element("p", "muted", missing);
+}
+
+function setBusy(id, busy, text) {
+  const control = get(id);
+  control.disabled = busy;
+  if (!control.dataset.label) control.dataset.label = control.textContent;
+  control.textContent = busy ? text : control.dataset.label;
+}
+
+function renderPreview(plan, request) {
+  const subscription = request.kind === "mihomo.subscription";
+  const summary = get("preview-summary");
+  summary.textContent = subscription ? (["upsert", "refresh"].includes(request.action) ? "Узел загрузит выходы по HTTPS после подтверждения." : "") : plan.summary;
+  summary.hidden = !summary.textContent;
+  const client = get("preview-client");
+  client.hidden = request.kind !== "wg.peer";
+  client.replaceChildren();
+  if (!client.hidden) {
+    client.append(element("h3", "", "Клиентский профиль"), detailList([
+      ["Endpoint", request.endpoint],
+      ["Маршруты", request.client_routes.length ? request.client_routes : "Подсети интерфейса"],
+      ["DNS", request.dns.length ? request.dns : missing],
+    ]));
+  }
+  const hosts = values(plan.hosts).map((host) => {
+    const item = element("article", subscription ? "preview-node subscription-preview" : "preview-node");
+    item.append(element("h3", "", hostName(host.id)));
+    const revision = subscription ? subscriptionPublicText(host.revision) : host.revision;
+    if (revision) item.append(element("p", "mono", "Ревизия " + revision));
+    if (subscription) {
+      const { route, subscription_count } = host.summary || {};
+      item.append(detailList([
+        ["Подписка", request.name],
+        ["Маршрут управляемых правил", Object.hasOwn(subscriptionRoutes, route) ? subscriptionRoutes[route] : ""],
+        ["Подписок после применения", Number.isInteger(subscription_count) ? subscription_count : null],
+      ]));
+    } else if (host.summary) {
+      item.append(detailBlock(host.summary));
+    }
+    return item;
+  });
+  get("preview-hosts").replaceChildren(...hosts);
+  get("plan-form").hidden = true;
+  get("plan-preview").hidden = false;
+  get("back-to-form").focus();
+}
+
+function operationError(error, kind) {
+  const message = errorText(error);
+  return kind === "mihomo.subscription" ? subscriptionPublicText(message) || "Операция с подпиской завершилась ошибкой." : message;
+}
+
+async function preview(event) {
+  event.preventDefault();
+  if (state.editorPending) return;
+  state.editorPending = true;
+  setBusy("request-plan", true, "Проверяем…");
+  notice("editor-error");
+  try {
+    const request = readPlan();
+    const pending = api("/api/plans", request);
+    if (request.kind === "mihomo.subscription") delete request.url;
+    const { id, summary, hosts } = await pending;
+    if (typeof id !== "string" || !id) throw new Error("Сервер не вернул идентификатор предпросмотра.");
+    state.plan = {
+      id,
+      summary: request.kind === "mihomo.subscription" ? subscriptionActions[request.action] : summary || operations[request.kind],
+    };
+    renderPreview({ ...state.plan, hosts }, request);
+  } catch (error) {
+    notice("editor-error", operationError(error, state.operation));
+  } finally {
+    state.editorPending = false;
+    setBusy("request-plan", false);
+  }
+}
+
+function backToForm() {
+  if (state.editorPending) return;
+  state.plan = null;
+  get("plan-preview").hidden = true;
+  get("plan-form").hidden = false;
+  notice("apply-error");
+  (get("subscription-url") || get("request-plan")).focus();
+}
+
+async function apply() {
+  if (state.editorPending || !state.plan) return;
+  const { id, summary } = state.plan;
+  const operation = state.operation;
+  const suggestedName = get("plan-form").elements.namedItem("name")?.value.trim();
+  state.editorPending = true;
+  setBusy("apply-plan", true, "Применяем…");
+  get("back-to-form").disabled = true;
+  notice("apply-error");
+  try {
+    const result = await api("/api/plans/" + encodeURIComponent(id) + "/apply", {});
+    const profile = operation === "wg.peer" ? result.profile : undefined;
+    delete result.profile;
+    get("editor").close();
+    openReceipt(publicJob({ kind: operation, summary, ...result }), profile, suggestedName);
+    void refresh();
+  } catch (error) {
+    notice("apply-error", operationError(error, operation));
+    void refresh();
+  } finally {
+    state.editorPending = false;
+    setBusy("apply-plan", false);
+    get("back-to-form").disabled = false;
+  }
+}
+
+function clearProfile() {
+  get("profile").hidden = true;
+  get("profile-controls").replaceChildren();
+  const qr = get("profile-qr");
+  qr.hidden = true;
+  qr.removeAttribute("src");
+}
+
+function renderProfile(profile, name) {
+  if (!profile) return;
+  let config = typeof profile.config === "string" ? profile.config : "";
+  const png = typeof profile.qr === "string" && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/u.test(profile.qr) ? profile.qr : "";
+  if (!config && !png) return;
+  const controls = get("profile-controls");
+  get("profile").hidden = false;
+  if (config) {
+    const filename = (name || "wireguard").replace(/[^A-Za-z0-9_-]+/gu, "-").slice(0, 50) || "wireguard";
+    const download = button("Скачать .conf", () => {
+      if (!config || !get("receipt").open) return;
+      const url = URL.createObjectURL(new Blob([config], { type: "application/octet-stream" }));
+      const link = element("a");
+      link.href = url;
+      link.download = filename + ".conf";
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      config = "";
+      download.disabled = true;
+      download.textContent = "Файл выдан";
+    }, "button primary compact");
+    controls.append(download);
+  }
+  if (png) {
+    const toggle = button("Показать QR-код", () => {
+      const qr = get("profile-qr");
+      if (qr.hidden) {
+        qr.src = png;
+        qr.hidden = false;
+        toggle.textContent = "Скрыть QR-код";
+      } else {
+        qr.hidden = true;
+        qr.removeAttribute("src");
+        toggle.textContent = "Показать QR-код";
+      }
+      toggle.setAttribute("aria-expanded", String(!qr.hidden));
+    });
+    toggle.setAttribute("aria-controls", "profile-qr");
+    toggle.setAttribute("aria-expanded", "false");
+    controls.append(toggle);
+  }
+}
+
+function openReceipt(job, profile, name) {
+  clearProfile();
+  notice("receipt-error");
+  state.receipt = job;
+  const details = detailList([
+    ["Операция", operations[job.kind] || job.kind],
+    ["Состояние", statusTag(job.status)],
+    ["Создана", job.created_at ? formatDate(job.created_at) : ""],
+    ["Запись", job.id ? element("code", "", job.id) : null],
+    ["Описание", job.summary],
+    ["Узлы", values(job.hosts).every((host) => typeof host === "string") ? values(job.hosts).map(hostName).join(", ") : ""],
+    ["Подробности", job.detail || job.error],
+  ]);
+  const info = get("receipt-info");
+  info.replaceChildren(details);
+  if (job.receipt || job.results || job.verification || (Array.isArray(job.hosts) && job.hosts.some((item) => typeof item === "object"))) {
+    const section = element("section", "receipt-details");
+    section.append(element("h3", "", "Результаты по узлам"));
+    section.append(detailBlock(job.receipt || job.results || job.verification || job.hosts));
+    info.append(section);
+  }
+  get("rollback-job").hidden = Boolean(profile) || !job.id || job.rollbackable !== true;
+  renderProfile(profile, name);
+  if (!get("receipt").open) get("receipt").showModal();
+}
+
+function openRollback() {
+  if (!state.receipt?.id) return;
+  const { id, kind } = state.receipt;
+  notice("rollback-error");
+  get("rollback-label").textContent = "Подтвердите откат операции «" + (operations[kind] || kind || id) + "» (" + id + ").";
+  get("rollback").showModal();
+}
+
+async function rollback() {
+  if (state.rollbackPending || !state.receipt?.id) return;
+  const job = state.receipt;
+  state.rollbackPending = true;
+  setBusy("confirm-rollback", true, "Откатываем…");
+  notice("rollback-error");
+  try {
+    const result = await api("/api/jobs/" + encodeURIComponent(job.id) + "/rollback", {});
+    get("rollback").close();
+    openReceipt(publicJob({ ...job, ...result }));
+    void refresh();
+  } catch (error) {
+    notice("rollback-error", operationError(error, job.kind));
+    void refresh();
+  } finally {
+    state.rollbackPending = false;
+    setBusy("confirm-rollback", false);
+  }
+}
+
+function renderProbeProviders() {
+  const host = get("probe-host").value;
+  const providers = values(inventory(host).mihomo?.providers);
+  const select = get("probe-provider");
+  selectOptions(select, providers.map((provider) => [provider.name, provider.name]), "Выберите поставщика");
+  if (!select.value && providers.length === 1) select.value = providers[0].name;
+}
+
+function probeHosts() {
+  return eligibleHosts("mihomo.rules").filter((host) => values(inventory(host.id).mihomo?.providers).length);
+}
+
+function openProbe(host = "", provider = "") {
+  const choices = probeHosts().map((item) => [item.id, item.label || item.id]);
+  get("probe-form").reset();
+  const select = get("probe-host");
+  selectOptions(select, choices);
+  if (host) select.value = host;
+  renderProbeProviders();
+  if (provider) get("probe-provider").value = provider;
+  notice("probe-error");
+  get("probe-result").hidden = true;
+  get("probe-result").replaceChildren();
+  get("probe").showModal();
+}
+
+async function probe(event) {
+  event.preventDefault();
+  if (state.probePending) return;
+  const form = new FormData(get("probe-form"));
+  const domain = String(form.get("domain")).trim();
+  if (!domain) {
+    notice("probe-error", "Укажите домен для проверки.");
+    return;
+  }
+  state.probePending = true;
+  setBusy("run-probe", true, "Проверяем…");
+  notice("probe-error");
+  const result = get("probe-result");
+  result.hidden = true;
+  try {
+    const data = await api("/api/probe", { host: form.get("host"), provider: form.get("provider"), domain });
+    result.replaceChildren(detailBlock(data.observation || data.result || data));
+    result.hidden = false;
+  } catch (error) {
+    notice("probe-error", errorText(error));
+  } finally {
+    state.probePending = false;
+    setBusy("run-probe", false);
+  }
+}
+
+const busyDialogs = new Map([
+  ["editor", "editorPending"],
+  ["probe", "probePending"],
+  ["rollback", "rollbackPending"],
+]);
+
+for (const action of document.querySelectorAll("[data-close]")) {
+  action.addEventListener("click", () => {
+    const id = action.dataset.close;
+    if (!state[busyDialogs.get(id)]) get(id).close();
+  });
+}
+for (const [id, pending] of busyDialogs) {
+  get(id).addEventListener("cancel", (event) => {
+    if (state[pending]) event.preventDefault();
+  });
+}
+for (const action of document.querySelectorAll("[data-operation]")) {
+  action.addEventListener("click", () => openOperation(action.dataset.operation));
+}
+
+get("receipt").addEventListener("close", () => {
+  clearProfile();
+  state.receipt = null;
+});
+get("editor").addEventListener("close", () => {
+  state.plan = null;
+  state.operation = "";
+  get("plan-fields").replaceChildren();
+  get("preview-client").replaceChildren();
+  get("preview-hosts").replaceChildren();
+});
+window.addEventListener("pagehide", () => {
+  if (get("receipt").open) get("receipt").close();
+  const url = get("subscription-url");
+  if (url) url.value = "";
+  clearProfile();
+});
+window.addEventListener("hashchange", renderShell);
+get("refresh").addEventListener("click", refresh);
+get("interface-filter").addEventListener("change", renderPeers);
+get("peer-search").addEventListener("input", renderPeers);
+get("plan-form").addEventListener("submit", preview);
+get("back-to-form").addEventListener("click", backToForm);
+get("apply-plan").addEventListener("click", apply);
+get("rollback-job").addEventListener("click", openRollback);
+get("confirm-rollback").addEventListener("click", rollback);
+get("open-probe").addEventListener("click", () => openProbe());
+get("probe-host").addEventListener("change", renderProbeProviders);
+get("probe-form").addEventListener("submit", probe);
+
+renderShell();
+renderHosts();
+renderPeers();
+renderMihomo();
+renderJobs();
+void refresh();

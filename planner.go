@@ -1,0 +1,521 @@
+package main
+
+import (
+	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/skip2/go-qrcode"
+)
+
+var (
+	interfaceName    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$`)
+	subscriptionName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
+	errBusy          = errors.New("Дождитесь завершения текущей операции")
+)
+
+type proposal struct {
+	Kind         string   `json:"kind"`
+	Hosts        []string `json:"hosts"`
+	Interface    string   `json:"interface,omitempty"`
+	Name         string   `json:"name,omitempty"`
+	AllowedIPs   []string `json:"allowed_ips,omitempty"`
+	Endpoint     string   `json:"endpoint,omitempty"`
+	DNS          []string `json:"dns,omitempty"`
+	ClientRoutes []string `json:"client_routes,omitempty"`
+	Addresses    []string `json:"addresses,omitempty"`
+	Port         int      `json:"port,omitempty"`
+	Provider     string   `json:"provider,omitempty"`
+	Rules        []string `json:"rules,omitempty"`
+	Action       string   `json:"action,omitempty"`
+	URL          string   `json:"url,omitempty"`
+	Route        string   `json:"route,omitempty"`
+}
+
+type hostPreview struct {
+	ID       string          `json:"id"`
+	Revision string          `json:"revision"`
+	Summary  json.RawMessage `json:"summary"`
+}
+
+type draftPlan struct {
+	ID      string        `json:"id"`
+	Summary string        `json:"summary"`
+	Hosts   []hostPreview `json:"hosts"`
+
+	kind    string
+	args    map[string]any
+	expires time.Time
+	active  string
+	server  string
+	config  string
+	qr      string
+}
+
+type controller struct {
+	cfg     settings
+	hosts   map[string]host
+	rpc     rpcFunc
+	journal *journal
+	mu      sync.Mutex
+	plans   map[string]draftPlan
+	writes  sync.Mutex
+}
+
+func newController(cfg settings, journal *journal, rpc rpcFunc) *controller {
+	c := &controller{cfg: cfg, hosts: make(map[string]host), rpc: rpc, journal: journal, plans: make(map[string]draftPlan)}
+	for _, h := range cfg.Hosts {
+		c.hosts[h.ID] = h
+	}
+	return c
+}
+
+type wgInterface struct {
+	Name      string   `json:"name"`
+	PublicKey string   `json:"public_key"`
+	Addresses []string `json:"addresses"`
+}
+
+type wgSnapshot struct {
+	Owner      bool          `json:"vip_owner"`
+	Interfaces []wgInterface `json:"interfaces"`
+}
+
+func (c *controller) clusterOrder(ctx context.Context, hosts []string, iface string) ([]string, string, string, []string, error) {
+	corder := c.cfg.Cluster.Hosts
+	if len(corder) != 2 || len(hosts) != 2 || !slices.Contains(hosts, corder[0]) || !slices.Contains(hosts, corder[1]) {
+		return nil, "", "", nil, errors.New("Выберите оба зарегистрированных узла пары")
+	}
+	if iface == "" {
+		iface = c.cfg.Cluster.Interface
+	}
+	var active string
+	var server string
+	var addresses []string
+	for _, id := range corder {
+		var info wgSnapshot
+		if err := c.rpc(ctx, c.hosts[id], "wg.inventory", nil, &info); err != nil {
+			return nil, "", "", nil, err
+		}
+		if info.Owner {
+			if active != "" {
+				return nil, "", "", nil, errors.New("VIP одновременно найден на двух узлах")
+			}
+			active = id
+		}
+		index := slices.IndexFunc(info.Interfaces, func(row wgInterface) bool { return row.Name == iface })
+		if index < 0 || !validKey(info.Interfaces[index].PublicKey) {
+			return nil, "", "", nil, errors.New("Не удалось подтвердить интерфейс на обоих узлах")
+		}
+		found := info.Interfaces[index]
+		if server != "" && server != found.PublicKey {
+			return nil, "", "", nil, errors.New("У интерфейсов пары разные серверные ключи")
+		}
+		server, addresses = found.PublicKey, found.Addresses
+	}
+	if active == "" {
+		return nil, "", "", nil, errors.New("Владелец VIP не найден")
+	}
+	order := slices.Clone(corder)
+	if order[0] == active {
+		slices.Reverse(order)
+	}
+	return order, active, server, addresses, nil
+}
+
+func validKey(text string) bool {
+	raw, err := base64.StdEncoding.DecodeString(text)
+	return err == nil && len(raw) == 32 && base64.StdEncoding.EncodeToString(raw) == text
+}
+
+func prefixes(values []string, max int, peer bool) ([]string, error) {
+	if len(values) < 1 || len(values) > max {
+		return nil, errors.New("Укажите допустимые адреса или подсети")
+	}
+	out := make([]string, 0, len(values))
+	seen := map[netip.Prefix]bool{}
+	for _, value := range values {
+		pre, err := netip.ParsePrefix(strings.TrimSpace(value))
+		if err != nil || pre.Addr().Is4In6() || pre.Addr().IsMulticast() || (peer && (pre.Bits() != pre.Addr().BitLen() || pre.Addr().IsUnspecified())) {
+			return nil, errors.New("Неверный IP-адрес или подсеть")
+		}
+		if seen[pre] {
+			return nil, errors.New("Адреса не должны повторяться")
+		}
+		seen[pre] = true
+		out = append(out, pre.String())
+	}
+	return out, nil
+}
+
+func clientConfig(p proposal, server string, networks []string, key *ecdh.PrivateKey) (string, string, error) {
+	address, port, err := net.SplitHostPort(p.Endpoint)
+	if err != nil || !(net.ParseIP(address) != nil || dnsName.MatchString(address)) {
+		return "", "", errors.New("Укажите адрес WireGuard с портом")
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return "", "", errors.New("Неверный порт WireGuard")
+	}
+	routes := p.ClientRoutes
+	if len(routes) == 0 {
+		for _, address := range networks {
+			if pre, err := netip.ParsePrefix(address); err == nil {
+				routes = append(routes, pre.Masked().String())
+			}
+		}
+	}
+	routes, err = prefixes(routes, 16, false)
+	if err != nil {
+		return "", "", err
+	}
+	for i, route := range routes {
+		pre, _ := netip.ParsePrefix(route)
+		routes[i] = pre.Masked().String()
+	}
+	var dns []string
+	if len(p.DNS) > 4 {
+		return "", "", errors.New("Укажите до четырёх DNS-адресов")
+	}
+	for _, value := range p.DNS {
+		ip, err := netip.ParseAddr(strings.TrimSpace(value))
+		if err != nil || ip.Zone() != "" || ip.IsUnspecified() {
+			return "", "", errors.New("Неверный DNS-адрес")
+		}
+		dns = append(dns, ip.String())
+	}
+	var conf strings.Builder
+	fmt.Fprintf(&conf, "[Interface]\nPrivateKey = %s\nAddress = %s\n", base64.StdEncoding.EncodeToString(key.Bytes()), strings.Join(p.AllowedIPs, ", "))
+	if len(dns) > 0 {
+		fmt.Fprintf(&conf, "DNS = %s\n", strings.Join(dns, ", "))
+	}
+	fmt.Fprintf(&conf, "\n[Peer]\nPublicKey = %s\nEndpoint = %s\nAllowedIPs = %s\nPersistentKeepalive = 25\n",
+		server, net.JoinHostPort(address, strconv.Itoa(portNumber)), strings.Join(routes, ", "))
+	config := conf.String()
+	png, err := qrcode.Encode(config, qrcode.Low, 280)
+	if err != nil {
+		return "", "", errors.New("Не удалось сформировать QR")
+	}
+	return config, "data:image/png;base64," + base64.StdEncoding.EncodeToString(png), nil
+}
+
+func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error) {
+	out := draftPlan{kind: p.Kind, args: make(map[string]any), expires: time.Now().Add(10 * time.Minute)}
+	if len(p.Hosts) == 0 || len(p.Hosts) > 2 || (len(p.Hosts) == 2 && p.Hosts[0] == p.Hosts[1]) {
+		return out, errors.New("Выберите один хост или пару APU")
+	}
+	for _, id := range p.Hosts {
+		if _, ok := c.hosts[id]; !ok {
+			return out, errors.New("Хост не зарегистрирован")
+		}
+	}
+	order := p.Hosts
+	switch p.Kind {
+	case "wg.peer":
+		if !idPattern.MatchString(p.Name) || !interfaceName.MatchString(p.Interface) {
+			return out, errors.New("Неверное имя профиля или интерфейса")
+		}
+		pair := c.cfg.Cluster
+		if len(p.Hosts) == 1 && p.Interface == pair.Interface && slices.Contains(pair.Hosts, p.Hosts[0]) {
+			return out, errors.New("Для действующего HA-интерфейса выберите обе APU")
+		}
+		var networks []string
+		var err error
+		if len(order) == 2 {
+			if p.Interface != pair.Interface {
+				return out, errors.New("Для пары доступен только настроенный HA-интерфейс")
+			}
+			order, out.active, out.server, networks, err = c.clusterOrder(ctx, order, p.Interface)
+		} else {
+			var found wgSnapshot
+			err = c.rpc(ctx, c.hosts[order[0]], "wg.inventory", nil, &found)
+			for _, iface := range found.Interfaces {
+				if iface.Name == p.Interface {
+					out.server, networks = iface.PublicKey, iface.Addresses
+				}
+			}
+		}
+		if err != nil {
+			return out, err
+		}
+		if !validKey(out.server) {
+			return out, errors.New("Интерфейс WireGuard не найден или выключен")
+		}
+		p.AllowedIPs, err = prefixes(p.AllowedIPs, 2, true)
+		if err != nil {
+			return out, err
+		}
+		key, err := ecdh.X25519().GenerateKey(rand.Reader)
+		if err != nil {
+			return out, err
+		}
+		out.config, out.qr, err = clientConfig(p, out.server, networks, key)
+		if err != nil {
+			return out, err
+		}
+		out.args["interface"], out.args["name"], out.args["allowed_ips"] = p.Interface, p.Name, p.AllowedIPs
+		out.args["public_key"] = base64.StdEncoding.EncodeToString(key.PublicKey().Bytes())
+		out.Summary = "Добавить WireGuard-профиль " + p.Name
+	case "wg.interface":
+		if len(order) != 1 || c.hosts[order[0]].Kind != "apu" || !interfaceName.MatchString(p.Interface) ||
+			!strings.HasPrefix(p.Interface, "wg-nx") || p.Port < 1024 || p.Port > 65535 {
+			return out, errors.New("Для нового интерфейса выберите одну APU, имя wg-nx… и свободный UDP-порт")
+		}
+		addresses, err := prefixes(p.Addresses, 2, false)
+		if err != nil {
+			return out, err
+		}
+		out.args["interface"], out.args["addresses"], out.args["port"] = p.Interface, addresses, p.Port
+		out.Summary = "Создать WireGuard-интерфейс " + p.Interface
+	case "mihomo.install":
+		if len(order) != 1 {
+			return out, errors.New("Установка Mihomo выполняется на одном хосте")
+		}
+		out.Summary = "Подготовить хост и установить Mihomo"
+	case "mihomo.rules":
+		if !idPattern.MatchString(p.Provider) || p.Rules == nil || len(p.Rules) > 350 {
+			return out, errors.New("Нужны имя управляемого списка и до 350 правил")
+		}
+		if len(order) == 2 {
+			var err error
+			order, out.active, _, _, err = c.clusterOrder(ctx, order, "")
+			if err != nil {
+				return out, err
+			}
+		}
+		out.args["provider"], out.args["rules"] = p.Provider, p.Rules
+		out.Summary = "Обновить список правил " + p.Provider
+	case "mihomo.subscription":
+		if len(order) != 1 || (p.Route != "" && p.Route != "direct" && p.Route != "vpn") {
+			return out, errors.New("Выберите один хост и допустимый маршрут")
+		}
+		if p.Action == "route" {
+			if p.Name != "" || p.URL != "" || p.Route == "" {
+				return out, errors.New("Для переключения укажите только маршрут")
+			}
+			out.Summary = "Изменить маршрут управляемых правил"
+		} else {
+			if !subscriptionName.MatchString(p.Name) || (p.Action != "upsert" && p.Action != "delete" && p.Action != "refresh") {
+				return out, errors.New("Неверное имя подписки или действие")
+			}
+			out.args["name"] = p.Name
+			if p.Action == "upsert" {
+				u, err := url.ParseRequestURI(p.URL)
+				if err != nil || len(p.URL) > 4096 || u.Scheme != "https" || u.Hostname() == "" ||
+					u.User != nil || strings.Contains(p.URL, "#") {
+					return out, errors.New("Нужна HTTPS-ссылка на подписку")
+				}
+				out.args["url"] = p.URL
+			} else if p.URL != "" {
+				return out, errors.New("Ссылка нужна только при добавлении или замене подписки")
+			}
+			if p.Action == "refresh" && p.Route != "" {
+				return out, errors.New("При обновлении подписки маршрут сохраняется")
+			}
+			out.Summary = "Изменить VPN-подписку " + p.Name
+		}
+		out.args["action"] = p.Action
+		if p.Route != "" {
+			out.args["route"] = p.Route
+		}
+	default:
+		return out, errors.New("Операция не поддерживается")
+	}
+
+	for _, id := range order {
+		row := hostPreview{ID: id}
+		if err := c.rpc(ctx, c.hosts[id], p.Kind+".preview", out.args, &row); err != nil {
+			return out, fmt.Errorf("%s: %w", id, err)
+		}
+		row.ID = id
+		if row.Revision == "" || len(row.Revision) > 160 {
+			return out, errRPC
+		}
+		if p.Kind == "mihomo.subscription" {
+			var summary struct {
+				Name              string `json:"name,omitempty"`
+				Action            string `json:"action"`
+				Route             string `json:"route"`
+				SubscriptionCount int    `json:"subscription_count"`
+			}
+			if err := json.Unmarshal(row.Summary, &summary); err != nil {
+				return out, errRPC
+			}
+			summary.Name, summary.Action = p.Name, p.Action
+			if summary.Route != "vpn" && summary.Route != "direct" {
+				return out, errRPC
+			}
+			row.Summary, _ = json.Marshal(summary)
+		}
+		out.Hosts = append(out.Hosts, row)
+	}
+	out.ID = rand.Text()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id, old := range c.plans {
+		if old.expires.Before(time.Now()) {
+			delete(c.plans, id)
+		}
+	}
+	if len(c.plans) >= 64 {
+		return out, errors.New("Слишком много неподтверждённых операций")
+	}
+	c.plans[out.ID] = out
+	planID := out.ID
+	time.AfterFunc(time.Until(out.expires), func() {
+		c.mu.Lock()
+		delete(c.plans, planID)
+		c.mu.Unlock()
+	})
+	return out, nil
+}
+
+type profileView struct {
+	Config string `json:"config"`
+	QR     string `json:"qr"`
+}
+
+type applyView struct {
+	jobView
+	Profile *profileView `json:"profile,omitempty"`
+}
+
+func (c *controller) verifyOrder(ctx context.Context, p draftPlan) error {
+	if p.active == "" {
+		return nil
+	}
+	_, active, server, _, err := c.clusterOrder(ctx, []string{p.Hosts[0].ID, p.Hosts[1].ID}, "")
+	if err != nil {
+		return err
+	}
+	if active != p.active || (p.server != "" && server != p.server) {
+		return errors.New("Роль APU или серверный ключ изменились. Создайте новый предпросмотр")
+	}
+	return nil
+}
+
+func (c *controller) rollbackReceipts(row *job) bool {
+	original := slices.Clone(row.Receipts)
+	for i := len(original) - 1; i >= 0; i-- {
+		item := original[i]
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
+		var result map[string]any
+		op, _, _ := strings.Cut(row.Kind, ".")
+		err := c.rpc(ctx, c.hosts[item.Host], op+".rollback", map[string]any{"token": item.Token}, &result)
+		cancel()
+		if err == nil {
+			row.Receipts = slices.DeleteFunc(row.Receipts, func(r receipt) bool { return r == item })
+		}
+	}
+	return len(row.Receipts) == 0
+}
+
+func (c *controller) apply(id string) (applyView, error) {
+	if !c.writes.TryLock() {
+		return applyView{}, errBusy
+	}
+	defer c.writes.Unlock()
+	c.mu.Lock()
+	p, ok := c.plans[id]
+	delete(c.plans, id)
+	c.mu.Unlock()
+	if !ok || p.expires.Before(time.Now()) {
+		return applyView{}, errors.New("Предпросмотр устарел или уже был применён")
+	}
+	row := job{jobView: jobView{ID: id, Kind: p.kind, Status: "applying", CreatedAt: time.Now(), Summary: p.Summary}}
+	row.Revisions = make(map[string]string, len(p.Hosts))
+	for _, h := range p.Hosts {
+		row.Revisions[h.ID] = h.Revision
+	}
+	if err := c.journal.save(row); err != nil {
+		return applyView{}, errors.New("Журнал недоступен")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	defer cancel()
+	var applyErr error
+	var unknown bool
+	for _, h := range p.Hosts {
+		if err := c.verifyOrder(ctx, p); err != nil {
+			applyErr = err
+			break
+		}
+		p.args["revision"] = h.Revision
+		var reply struct {
+			Token string `json:"token"`
+		}
+		if err := c.rpc(ctx, c.hosts[h.ID], p.kind+".apply", p.args, &reply); err != nil {
+			applyErr = fmt.Errorf("%s: %w", h.ID, err)
+			unknown = errors.Is(err, errRPC)
+			break
+		}
+		if reply.Token != "" {
+			row.Receipts = append(row.Receipts, receipt{h.ID, reply.Token})
+			if err := c.journal.save(row); err != nil {
+				applyErr = errors.New("Не удалось записать подтверждение. Выполнен запрос на откат")
+				break
+			}
+		}
+	}
+	if applyErr == nil {
+		applyErr = c.verifyOrder(ctx, p)
+	}
+	if applyErr != nil {
+		row.Status, row.Detail = "failed", applyErr.Error()
+		if len(row.Receipts) > 0 {
+			row.Status = "rolled_back"
+			if !c.rollbackReceipts(&row) {
+				row.Status = "rollback_failed"
+			}
+		}
+		if unknown {
+			row.Status = "unknown"
+		}
+	} else {
+		row.Status = "done"
+	}
+	row.Rollbackable = len(row.Receipts) > 0 && (row.Status == "done" || row.Status == "rollback_failed")
+	if err := c.journal.save(row); err != nil {
+		return applyView{}, errors.New("Результат не удалось записать в журнал. Проверьте инвентарь")
+	}
+	result := applyView{jobView: row.jobView}
+	if applyErr == nil && p.config != "" {
+		result.Profile = &profileView{Config: p.config, QR: p.qr}
+	}
+	return result, nil
+}
+
+func (c *controller) rollback(id string) (jobView, error) {
+	if !c.writes.TryLock() {
+		return jobView{}, errBusy
+	}
+	defer c.writes.Unlock()
+	row, ok := c.journal.get(id)
+	if !ok || !row.Rollbackable {
+		return jobView{}, errors.New("Откат этой операции недоступен")
+	}
+	row.Status, row.Rollbackable = "rolling_back", false
+	if err := c.journal.save(row); err != nil {
+		return jobView{}, errors.New("Журнал недоступен")
+	}
+	row.Status, row.Detail = "rolled_back", ""
+	if !c.rollbackReceipts(&row) {
+		row.Status, row.Detail, row.Rollbackable = "rollback_failed", "Не все хосты подтвердили откат", true
+	}
+	if err := c.journal.save(row); err != nil {
+		return jobView{}, errors.New("Результат отката не удалось записать в журнал")
+	}
+	return row.jobView, nil
+}

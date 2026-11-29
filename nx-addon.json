@@ -1,0 +1,91 @@
+{
+  "api": 1,
+  "description": {
+    "en": "Private WireGuard inventory and provisioning, and Mihomo installation and rule management.",
+    "ru": "Частное управление профилями WireGuard, установка Mihomo и управление правилами."
+  },
+  "docs": "https://github.com/bitplain/nx-network-admin#readme",
+  "events": [
+    "panel.addon_removed"
+  ],
+  "health": "/health",
+  "install": {
+    "binary": {
+      "linux-amd64": "nx-network-admin-linux-amd64.tar.gz",
+      "linux-arm64": "nx-network-admin-linux-arm64.tar.gz"
+    },
+    "options": [
+      {
+        "choices": [
+          "self-signed"
+        ],
+        "default": "self-signed",
+        "key": "https",
+        "label": {
+          "en": "HTTPS certificate",
+          "ru": "Сертификат HTTPS"
+        },
+        "type": "choice"
+      },
+      {
+        "default": 9443,
+        "help": {
+          "en": "Choose a free TCP port from 1024 to 65535.",
+          "ru": "Выберите свободный TCP-порт от 1024 до 65535."
+        },
+        "key": "port",
+        "label": {
+          "en": "Addon port",
+          "ru": "Порт аддона"
+        },
+        "type": "port"
+      },
+      {
+        "help": {
+          "en": "An HTTPS origin in your private network, with the addon port, for example https://192.168.10.25:9443. NX must be able to reach it.",
+          "ru": "Адрес HTTPS в вашей приватной сети с портом аддона, например https://192.168.10.25:9443. Панель NX должна видеть этот адрес."
+        },
+        "key": "public_url",
+        "label": {
+          "en": "Private admin URL",
+          "ru": "Приватный адрес админки"
+        },
+        "required": true,
+        "type": "url"
+      },
+      {
+        "help": {
+          "en": "Set a local private IP if the admin URL uses a DNS name. Leave blank when the URL already uses the local private IP.",
+          "ru": "Укажите локальный приватный IP, если в адресе админки используется DNS-имя. Если там уже локальный приватный IP, оставьте поле пустым."
+        },
+        "key": "listen_address",
+        "label": {
+          "en": "Private bind IP (optional)",
+          "ru": "Приватный IP для привязки (необязательно)"
+        },
+        "type": "string"
+      },
+      {
+        "key": "admin_password",
+        "label": {
+          "en": "Administrator password",
+          "ru": "Пароль администратора"
+        },
+        "required": true,
+        "type": "password"
+      }
+    ]
+  },
+  "license": "MIT",
+  "name": "Network Admin",
+  "publisher": "Bitplain",
+  "requires": {
+    "panel": "\u003e=0.2.1"
+  },
+  "setup": "/nx/setup",
+  "signature": "s+ims2TUA41SCAScwS32Bu34yy+C/W10URV9gJbWT+G3mZ/Q6aNUeD9pKJpRHIirl0KJYgC0hkOIugrF2zZ+Dw==",
+  "slug": "nx-network-admin",
+  "ui": "/",
+  "version": "0.1.1",
+  "webhook": "/nx/events"
+}

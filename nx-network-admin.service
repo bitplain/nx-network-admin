@@ -1,0 +1,22 @@
+[Unit]
+Description=NX Network Admin
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nx-network-admin
+Group=nx-network-admin
+UMask=0077
+StateDirectory=nx-network-admin
+StateDirectoryMode=0700
+EnvironmentFile=-/etc/nx-network-admin/nx.env
+ExecStart=/usr/local/sbin/nx-network-admin
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=7min
+PrivateTmp=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

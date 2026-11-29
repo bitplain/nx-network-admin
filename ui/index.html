@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>NX Network Admin</title>
+  <link rel="stylesheet" href="/ui/style.css">
+  <script defer src="/ui/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Перейти к содержимому</a>
+  <div class="console">
+    <aside class="sidebar">
+      <a class="brand" href="#wireguard" aria-label="NX Network Admin, WireGuard">
+        <span class="brand-mark" aria-hidden="true">NX</span>
+        <span>Network Admin</span>
+      </a>
+      <nav class="nav" aria-label="Управление сетью">
+        <a href="#wireguard" class="nav-item" data-section="wireguard" aria-current="page"><span class="nav-icon icon-tunnel" aria-hidden="true"></span>WireGuard</a>
+        <a href="#mihomo" class="nav-item" data-section="mihomo"><span class="nav-icon icon-rules" aria-hidden="true"></span>Mihomo</a>
+        <a href="#jobs" class="nav-item" data-section="jobs"><span class="nav-icon icon-journal" aria-hidden="true"></span>Журнал</a>
+      </nav>
+      <div class="sidebar-foot"><span class="small-lamp" aria-hidden="true"></span><span>Панель оператора</span></div>
+    </aside>
+    <main id="main" class="workspace">
+      <div class="topbar">
+        <div class="topbar-location"><span class="muted">Управление сетью</span><span class="top-divider" aria-hidden="true">/</span><strong id="location-label">WireGuard</strong></div>
+        <div class="topbar-tools"><span class="sync-label" id="sync-state" role="status">Загрузка…</span><button class="button quiet compact" id="refresh" type="button"><span class="refresh-icon" aria-hidden="true">↻</span> Обновить</button></div>
+      </div>
+      <div class="content">
+        <p id="main-error" class="notice danger" role="alert" hidden></p>
+        <section id="view-wireguard" aria-labelledby="title-wireguard">
+          <header class="section-header">
+            <div>
+              <h1 id="title-wireguard">WireGuard</h1>
+              <p>Интерфейсы и клиенты на VPN-узлах.</p>
+            </div>
+            <div class="actions">
+              <button class="button quiet" type="button" data-operation="wg.interface" disabled>Новый интерфейс</button>
+              <button class="button primary" type="button" data-operation="wg.peer" disabled><span aria-hidden="true">＋</span> Новый клиент</button>
+            </div>
+          </header>
+          <div id="host-strip" class="host-strip" aria-label="Узлы сети"></div>
+          <article class="board" aria-labelledby="peer-heading">
+            <header class="board-header">
+              <div><h2 id="peer-heading">Клиенты</h2><p id="peer-meta">Загрузка состояния узлов…</p></div>
+              <div class="board-tools">
+                <label class="filter-control"><span>Интерфейс</span><select id="interface-filter"><option value="">Все</option></select></label>
+                <label class="filter-control search-control"><span>Поиск клиентов</span><input type="search" id="peer-search" placeholder="Имя, IP или ключ" spellcheck="false"></label>
+              </div>
+            </header>
+            <div id="peers"></div>
+          </article>
+        </section>
+        <section id="view-mihomo" aria-labelledby="title-mihomo" hidden>
+          <header class="section-header">
+            <div>
+              <h1 id="title-mihomo">Mihomo</h1>
+              <p>VPN-подписки, поставщики правил и проверка маршрута.</p>
+            </div>
+            <div class="actions">
+              <button class="button quiet" type="button" id="open-probe" disabled>Проверить домен</button>
+              <button class="button primary" type="button" data-operation="mihomo.install" disabled>Установить Mihomo</button>
+            </div>
+          </header>
+          <div id="mihomo-hosts" class="mihomo-hosts"></div>
+        </section>
+        <section id="view-jobs" aria-labelledby="title-jobs" hidden>
+          <header class="section-header">
+            <div>
+              <h1 id="title-jobs">Журнал операций</h1>
+              <p>Результаты применения, подтверждения и откаты.</p>
+            </div>
+          </header>
+          <article class="board" aria-labelledby="jobs-heading">
+            <header class="board-header"><div><h2 id="jobs-heading">Операции</h2><p id="job-meta">Загрузка журнала…</p></div></header>
+            <div id="jobs"></div>
+          </article>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="editor" aria-labelledby="editor-heading">
+    <header class="dialog-head">
+      <div><p class="dialog-kicker" id="editor-context"></p><h2 id="editor-heading"></h2></div>
+      <button class="button quiet compact dialog-close" type="button" data-close="editor" aria-label="Закрыть">×</button>
+    </header>
+    <div class="dialog-body">
+      <form id="plan-form" autocomplete="off">
+        <fieldset id="target-fields">
+          <legend>Узлы</legend>
+          <div id="target-options" class="check-list"></div>
+        </fieldset>
+        <div id="plan-fields" class="form-grid"></div>
+        <p class="notice danger" id="editor-error" role="alert" hidden></p>
+        <div class="dialog-actions"><button class="button quiet" type="button" data-close="editor">Отмена</button><button class="button primary" type="submit" id="request-plan">Предпросмотр</button></div>
+      </form>
+      <section id="plan-preview" aria-label="Предпросмотр изменений" hidden>
+        <p id="preview-summary"></p>
+        <div id="preview-client" class="preview-node preview-client" hidden></div>
+        <div id="preview-hosts" class="preview-hosts"></div>
+        <p class="notice danger" id="apply-error" role="alert" hidden></p>
+        <div class="dialog-actions"><button class="button quiet" type="button" id="back-to-form">Назад</button><button class="button primary" type="button" id="apply-plan">Подтвердить и применить</button></div>
+      </section>
+    </div>
+  </dialog>
+
+  <dialog id="receipt" aria-labelledby="receipt-heading">
+    <header class="dialog-head">
+      <div><p class="dialog-kicker">Журнал операций</p><h2 id="receipt-heading">Результат операции</h2></div>
+      <button class="button quiet compact dialog-close" type="button" data-close="receipt" aria-label="Закрыть">×</button>
+    </header>
+    <div class="dialog-body">
+      <div id="receipt-info"></div>
+      <section class="profile" id="profile" aria-labelledby="profile-heading" hidden>
+        <h3 id="profile-heading">Профиль WireGuard</h3>
+        <p>Скачайте файл или отсканируйте QR-код, пока открыто это окно.</p>
+        <div id="profile-controls" class="actions"></div>
+        <img id="profile-qr" class="profile-qr" alt="QR-код клиентского профиля WireGuard" hidden>
+      </section>
+      <p class="notice danger" id="receipt-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="button quiet" type="button" id="rollback-job" hidden>Откатить…</button>
+        <button class="button primary" type="button" data-close="receipt">Готово</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="rollback" aria-labelledby="rollback-heading">
+    <header class="dialog-head">
+      <div><p class="dialog-kicker">Журнал операций</p><h2 id="rollback-heading">Откат операции</h2></div>
+      <button class="button quiet compact dialog-close" type="button" data-close="rollback" aria-label="Закрыть">×</button>
+    </header>
+    <div class="dialog-body">
+      <p id="rollback-label"></p>
+      <p class="notice danger" id="rollback-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button class="button quiet" type="button" data-close="rollback">Отмена</button><button class="button dangerous" id="confirm-rollback" type="button">Подтвердить откат</button></div>
+    </div>
+  </dialog>
+
+  <dialog id="probe" aria-labelledby="probe-heading">
+    <header class="dialog-head">
+      <div><p class="dialog-kicker">Mihomo</p><h2 id="probe-heading">Проверка домена</h2></div>
+      <button class="button quiet compact dialog-close" type="button" data-close="probe" aria-label="Закрыть">×</button>
+    </header>
+    <div class="dialog-body">
+      <form id="probe-form">
+        <div class="form-grid">
+          <label>Узел<select name="host" id="probe-host" required></select></label>
+          <label>Поставщик правил<select name="provider" id="probe-provider" required><option value="">Выберите поставщика</option></select></label>
+          <label class="span-all">Домен<input name="domain" type="text" placeholder="example.com" maxlength="253" autocomplete="off" spellcheck="false" required></label>
+        </div>
+        <p class="notice danger" id="probe-error" role="alert" hidden></p>
+        <div id="probe-result" class="probe-result" role="status" hidden></div>
+        <div class="dialog-actions"><button class="button quiet" type="button" data-close="probe">Закрыть</button><button class="button primary" type="submit" id="run-probe">Проверить</button></div>
+      </form>
+    </div>
+  </dialog>
+</body>
+</html>
