@@ -313,6 +313,19 @@ func vipClientAllowed(addr string, allowed []netip.Prefix) bool {
 	return false
 }
 
+func vipBodyless(r *http.Request) bool {
+	if r.ContentLength > 0 || len(r.TransferEncoding) != 0 || len(r.Trailer) != 0 {
+		return false
+	}
+	if r.Body == nil || r.Body == http.NoBody {
+		return true
+	}
+	// HTTP/2 can provide a stream body even when the request has no payload.
+	var first [1]byte
+	_, err := io.ReadFull(r.Body, first[:])
+	return err == io.EOF && len(r.Trailer) == 0
+}
+
 func vipGatewayHandler(config vipGatewayConfig, backends [2]vipBackend) http.Handler {
 	proxy := &httputil.ReverseProxy{
 		Transport: vipFailoverTransport{backends: backends, writable: config.AllowWrites},
@@ -345,7 +358,7 @@ func vipGatewayHandler(config vipGatewayConfig, backends [2]vipBackend) http.Han
 			http.NotFound(w, r)
 			return
 		}
-		if r.Header.Get("Upgrade") != "" || (!write && r.Body != nil && r.Body != http.NoBody) {
+		if r.Header.Get("Upgrade") != "" || (!write && !vipBodyless(r)) {
 			replyError(w, http.StatusBadRequest, errors.New("Ожидался запрос чтения без тела"))
 			return
 		}
@@ -359,6 +372,9 @@ func vipGatewayHandler(config vipGatewayConfig, backends [2]vipBackend) http.Han
 				r.Body = http.NoBody
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, 65536)
+		} else {
+			r.Body = http.NoBody
+			r.ContentLength = 0
 		}
 		proxy.ServeHTTP(w, r)
 	}))

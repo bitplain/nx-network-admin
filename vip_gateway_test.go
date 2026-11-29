@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -216,5 +217,50 @@ func TestVIPGatewayRejectsUnsafeRequestsAndWrongTLSPin(t *testing.T) {
 	got := requestThroughVIP(front, "HEAD", "/health", "10.180.0.2:1000", config.Listen, "Basic c2FtcGxl")
 	if got.Code != 200 || got.Header().Get(vipBackendHeader) != "peer" || local.probes.Load() != 0 || peer.reads.Load() != 1 {
 		t.Fatal("wrong TLS pin reached backend or healthy peer was not used")
+	}
+}
+
+func TestVIPGatewayHTTP2ReadsMustBeBodyless(t *testing.T) {
+	local := startVIPBackendFixture(t, "local", 7, false)
+	vip := vipGatewayConfig{
+		Listen:         "192.168.40.10:9443",
+		AllowedClients: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
+	}
+	front := httptest.NewUnstartedServer(vipGatewayHandler(vip, [2]vipBackend{local.backend, local.backend}))
+	front.EnableHTTP2 = true
+	front.StartTLS()
+	defer front.Close()
+
+	for _, test := range []struct {
+		name   string
+		method string
+		body   io.Reader
+		status int
+	}{
+		{"empty GET", http.MethodGet, nil, http.StatusOK},
+		{"empty HEAD", http.MethodHead, nil, http.StatusOK},
+		{"GET with declared payload", http.MethodGet, strings.NewReader("payload"), http.StatusBadRequest},
+		{"GET with undeclared payload", http.MethodGet, io.NopCloser(strings.NewReader("payload")), http.StatusBadRequest},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req, err := http.NewRequest(test.method, front.URL+"/health", test.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = vip.Listen
+			req.Header.Set("Authorization", "Basic c2FtcGxl")
+			probes := local.probes.Load()
+			resp, err := front.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.ProtoMajor != 2 || resp.StatusCode != test.status {
+				t.Fatalf("received %s %d, want HTTP/2 %d", resp.Proto, resp.StatusCode, test.status)
+			}
+			if test.status == http.StatusBadRequest && local.probes.Load() != probes {
+				t.Fatal("payload-bearing read reached the backend")
+			}
+		})
 	}
 }
