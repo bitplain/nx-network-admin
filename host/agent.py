@@ -33,6 +33,14 @@ METHODS = {
     "mihomo.rollback": ({"token"}, set()),
     "mihomo.probe": ({"provider", "domain"}, set()),
     "observer.inventory": (set(), set()),
+    "cluster.inspect": ({"interface", "vip", "address", "peer_address"}, set()),
+    "cluster.apply": ({"interface", "vip", "address", "peer_address", "primary", "vrid", "revision", "token"}, set()),
+    "cluster.activate": ({"token"}, set()),
+    "cluster.rollback": ({"token"}, set()),
+    "cluster.wg.prepare": ({"interface", "token"}, set()),
+    "cluster.wg.seal": ({"interface", "certificate"}, set()),
+    "cluster.wg.import": ({"interface", "token", "envelope"}, set()),
+    "cluster.wg.rollback": ({"interface", "token"}, set()),
 }
 
 
@@ -140,6 +148,19 @@ def observer_status():
 def execute(op, args, rules):
     mutates = op.endswith(".apply") or op.endswith(".rollback")
     subsystem = op.partition(".")[0]
+    if subsystem == "cluster":
+        cluster = rules.get("cluster", {})
+        if not isinstance(cluster, dict):
+            raise ValueError("invalid cluster host policy")
+        writable = rules.get("writes_enabled") is True and cluster.get("allow_create") is True
+        if op != "cluster.inspect" and not writable:
+            raise ValueError("host policy does not permit creating a managed VIP")
+        if op.startswith("cluster.wg."):
+            from cluster_wg import handle
+            local = os.environ.get("SUDO_USER", "root") in ("root", "nx-network-admin")
+            return handle(op, args, rules.get("wg", {}), local=local and not os.environ.get("SSH_ORIGINAL_COMMAND"))
+        from cluster import handle
+        return handle(op, args, writable=writable)
     if mutates and not write_allowed(rules, subsystem):
         raise ValueError("host policy permits read-only operations for this subsystem")
     if subsystem == "wg":

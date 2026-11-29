@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/skip2/go-qrcode"
@@ -66,13 +67,15 @@ type draftPlan struct {
 }
 
 type controller struct {
-	cfg     settings
-	hosts   map[string]host
-	rpc     rpcFunc
-	journal *journal
-	mu      sync.Mutex
-	plans   map[string]draftPlan
-	writes  sync.Mutex
+	cfg          settings
+	hosts        map[string]host
+	rpc          rpcFunc
+	journal      *journal
+	mu           sync.Mutex
+	plans        map[string]draftPlan
+	writes       sync.Mutex
+	enrolled     atomic.Pointer[clusterEnrollment]
+	clusterDraft *clusterDraft
 }
 
 func newController(cfg settings, journal *journal, rpc rpcFunc) *controller {
@@ -95,19 +98,28 @@ type wgSnapshot struct {
 }
 
 func (c *controller) clusterOrder(ctx context.Context, hosts []string, iface string) ([]string, string, string, []string, error) {
-	corder := c.cfg.Cluster.Hosts
+	pair := c.clusterConfig()
+	corder := pair.Hosts
 	if len(corder) != 2 || len(hosts) != 2 || !slices.Contains(hosts, corder[0]) || !slices.Contains(hosts, corder[1]) {
 		return nil, "", "", nil, errors.New("Выберите оба зарегистрированных узла пары")
 	}
 	if iface == "" {
-		iface = c.cfg.Cluster.Interface
+		iface = pair.Interface
 	}
 	var active string
 	var server string
 	var addresses []string
+	enrolled := c.enrolled.Load()
 	for _, id := range corder {
+		target, _ := c.lookupHost(id)
 		var info wgSnapshot
-		if err := c.rpc(ctx, c.hosts[id], "wg.inventory", nil, &info); err != nil {
+		if enrolled != nil {
+			facts, err := c.clusterFacts(ctx, target, enrolled.Cluster, id == enrolled.LocalID)
+			if err != nil {
+				return nil, "", "", nil, err
+			}
+			info = wgSnapshot{Owner: facts.VIPPresent, Interfaces: []wgInterface{{Name: iface, PublicKey: facts.WGPublicKey, Addresses: facts.WGAddresses}}}
+		} else if err := c.rpc(ctx, target, "wg.inventory", nil, &info); err != nil {
 			return nil, "", "", nil, err
 		}
 		if info.Owner {
@@ -218,8 +230,11 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 		return out, errors.New("Выберите один хост или пару APU")
 	}
 	for _, id := range p.Hosts {
-		if _, ok := c.hosts[id]; !ok {
+		if _, ok := c.lookupHost(id); !ok {
 			return out, errors.New("Хост не зарегистрирован")
+		}
+		if c.standbyReadOnly(id) {
+			return out, errors.New("Резервный узел существующего кластера подключён только для чтения")
 		}
 	}
 	order := p.Hosts
@@ -228,7 +243,7 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 		if !idPattern.MatchString(p.Name) || !interfaceName.MatchString(p.Interface) {
 			return out, errors.New("Неверное имя профиля или интерфейса")
 		}
-		pair := c.cfg.Cluster
+		pair := c.clusterConfig()
 		if len(p.Hosts) == 1 && p.Interface == pair.Interface && slices.Contains(pair.Hosts, p.Hosts[0]) {
 			return out, errors.New("Для действующего HA-интерфейса выберите обе APU")
 		}
@@ -241,7 +256,8 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 			order, out.active, out.server, networks, err = c.clusterOrder(ctx, order, p.Interface)
 		} else {
 			var found wgSnapshot
-			err = c.rpc(ctx, c.hosts[order[0]], "wg.inventory", nil, &found)
+			target, _ := c.lookupHost(order[0])
+			err = c.rpc(ctx, target, "wg.inventory", nil, &found)
 			for _, iface := range found.Interfaces {
 				if iface.Name == p.Interface {
 					out.server, networks = iface.PublicKey, iface.Addresses
@@ -270,7 +286,8 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 		out.args["public_key"] = base64.StdEncoding.EncodeToString(key.PublicKey().Bytes())
 		out.Summary = "Добавить WireGuard-профиль " + p.Name
 	case "wg.interface":
-		if len(order) != 1 || c.hosts[order[0]].Kind != "apu" || !interfaceName.MatchString(p.Interface) ||
+		target, _ := c.lookupHost(order[0])
+		if len(order) != 1 || (target.Kind != "apu" && target.Transport != "local") || !interfaceName.MatchString(p.Interface) ||
 			!strings.HasPrefix(p.Interface, "wg-nx") || p.Port < 1024 || p.Port > 65535 {
 			return out, errors.New("Для нового интерфейса выберите одну APU, имя wg-nx… и свободный UDP-порт")
 		}
@@ -337,7 +354,8 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 
 	for _, id := range order {
 		row := hostPreview{ID: id}
-		if err := c.rpc(ctx, c.hosts[id], p.Kind+".preview", out.args, &row); err != nil {
+		target, _ := c.lookupHost(id)
+		if err := c.rpc(ctx, target, p.Kind+".preview", out.args, &row); err != nil {
 			return out, fmt.Errorf("%s: %w", id, err)
 		}
 		row.ID = id
@@ -395,6 +413,10 @@ type applyView struct {
 
 func (c *controller) verifyOrder(ctx context.Context, p draftPlan) error {
 	if p.active == "" {
+		pair := c.clusterConfig()
+		if p.kind == "wg.peer" && len(p.Hosts) == 1 && p.args["interface"] == pair.Interface && slices.Contains(pair.Hosts, p.Hosts[0].ID) {
+			return errors.New("Интерфейс подключён к кластеру. Создайте новый предпросмотр для пары")
+		}
 		return nil
 	}
 	_, active, server, _, err := c.clusterOrder(ctx, []string{p.Hosts[0].ID, p.Hosts[1].ID}, "")
@@ -414,7 +436,8 @@ func (c *controller) rollbackReceipts(row *job) bool {
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
 		var result map[string]any
 		op, _, _ := strings.Cut(row.Kind, ".")
-		err := c.rpc(ctx, c.hosts[item.Host], op+".rollback", map[string]any{"token": item.Token}, &result)
+		target, _ := c.lookupHost(item.Host)
+		err := c.rpc(ctx, target, op+".rollback", map[string]any{"token": item.Token}, &result)
 		cancel()
 		if err == nil {
 			row.Receipts = slices.DeleteFunc(row.Receipts, func(r receipt) bool { return r == item })
@@ -436,6 +459,7 @@ func (c *controller) apply(id string) (applyView, error) {
 		return applyView{}, errors.New("Предпросмотр устарел или уже был применён")
 	}
 	row := job{jobView: jobView{ID: id, Kind: p.kind, Status: "applying", CreatedAt: time.Now(), Summary: p.Summary}}
+	row.Interface, _ = p.args["interface"].(string)
 	row.Revisions = make(map[string]string, len(p.Hosts))
 	for _, h := range p.Hosts {
 		row.Revisions[h.ID] = h.Revision
@@ -456,7 +480,8 @@ func (c *controller) apply(id string) (applyView, error) {
 		var reply struct {
 			Token string `json:"token"`
 		}
-		if err := c.rpc(ctx, c.hosts[h.ID], p.kind+".apply", p.args, &reply); err != nil {
+		target, _ := c.lookupHost(h.ID)
+		if err := c.rpc(ctx, target, p.kind+".apply", p.args, &reply); err != nil {
 			applyErr = fmt.Errorf("%s: %w", h.ID, err)
 			unknown = errors.Is(err, errRPC)
 			break
@@ -505,6 +530,16 @@ func (c *controller) rollback(id string) (jobView, error) {
 	row, ok := c.journal.get(id)
 	if !ok || !row.Rollbackable {
 		return jobView{}, errors.New("Откат этой операции недоступен")
+	}
+	if c.enrolled.Load() != nil && strings.HasPrefix(row.Kind, "wg.") {
+		pair := c.clusterConfig()
+		if row.Interface == "" || row.Interface == pair.Interface {
+			_, primary := row.Revisions[pair.Hosts[0]]
+			_, standby := row.Revisions[pair.Hosts[1]]
+			if primary != standby {
+				return jobView{}, errors.New("Откат на одном узле нарушит синхронизацию WireGuard в кластере")
+			}
+		}
 	}
 	row.Status, row.Rollbackable = "rolling_back", false
 	if err := c.journal.save(row); err != nil {

@@ -87,6 +87,7 @@ code, .mono { font-family: var(--mono); font-size: .86em; overflow-wrap: anywher
 .icon-tunnel { border-radius: 48% .21rem 48% .21rem; transform: rotate(-12deg); }
 .icon-tunnel::after { inset: .25rem .17rem; border-bottom: 1px solid currentColor; }
 .icon-rules::after { inset: .16rem .13rem; border-top: 1px solid currentColor; border-bottom: 1px solid currentColor; transform: skewX(-24deg); }
+.icon-cluster::after { inset: .17rem; border: 1px solid currentColor; border-radius: .12rem; }
 .icon-monitor::after { inset: .11rem .17rem; border-bottom: 1px solid currentColor; border-left: 1px solid currentColor; transform: skewY(-30deg); }
 .icon-journal::after { inset: .17rem .13rem; border-top: 1px solid currentColor; border-bottom: 1px solid currentColor; }
 .sidebar-foot { display: flex; align-items: center; gap: .55rem; margin: auto .55rem 0; padding-top: 1.1rem; border-top: 1px solid var(--line-soft); color: var(--dim); font-size: .81rem; }
@@ -313,6 +314,21 @@ legend { padding: 0 .22rem; color: var(--muted); font-size: .84rem; font-weight:
 .profile-qr { display: block; width: min(16rem, 100%); min-height: 5rem; height: auto; margin: .75rem auto 0; background: white; }
 .probe-result { padding: .7rem .8rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--field); }
 
+.cluster-board { max-width: 44rem; padding: 1rem; }
+.cluster-board h2 { font-size: 1.15rem; font-weight: 710; }
+.cluster-summary-heading { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .75rem; margin-bottom: .8rem; }
+.cluster-summary-heading .tag { white-space: normal; }
+.cluster-fields { margin-bottom: .8rem; }
+.cluster-key-check { display: grid; justify-items: start; gap: .65rem; margin-top: .8rem; }
+.cluster-key-check .preview-node { width: 100%; min-width: 0; }
+.cluster-key-check code { display: block; margin: .32rem 0 .53rem; color: var(--mint); }
+.cluster-key-file { display: grid; gap: .22rem; margin-top: .8rem; font-size: .85rem; font-weight: 650; }
+.cluster-key-file input { width: 100%; }
+.cluster-key-file input::file-selector-button { margin-right: .58rem; padding: .3rem .52rem; border: 1px solid var(--line); border-radius: .28rem; color: var(--ink); background: var(--raised); font: inherit; }
+.cluster-review { margin: .6rem 0; }
+.cluster-steps { margin: .72rem 0 0; padding: .68rem 0 0 1.25rem; border-top: 1px solid var(--line-soft); color: var(--muted); font-size: .86rem; }
+.cluster-steps li + li { margin-top: .2rem; }
+
 @media (max-width: 850px) {
   .console { grid-template-columns: 12rem minmax(0, 1fr); }
   .sidebar { padding-inline: .6rem; }
@@ -323,7 +339,7 @@ legend { padding: 0 .22rem; color: var(--muted); font-size: .84rem; font-weight:
   .sidebar { position: static; height: auto; padding: .55rem .75rem .6rem; border: 0; border-bottom: 1px solid var(--line-soft); }
   .brand { margin: 0 0 .65rem; }
   .brand-mark { width: 2rem; height: 2rem; }
-  .nav { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .nav { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   .nav-item { justify-content: center; gap: .43rem; min-height: 2.55rem; padding-inline: .2rem; font-size: .83rem; }
   .sidebar-foot { display: none; }
   .topbar { min-height: 3.4rem; justify-content: flex-end; padding-inline: 1.1rem; }
@@ -333,6 +349,9 @@ legend { padding: 0 .22rem; color: var(--muted); font-size: .84rem; font-weight:
   .search-control { flex: 1; }
   th, td { padding-inline: .72rem; }
 }
+@media (max-width: 570px) {
+  .nav { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 @media (max-width: 360px) {
   .form-grid { grid-template-columns: minmax(0, 1fr); }
   .nav-icon { display: none; }
@@ -341,6 +360,7 @@ legend { padding: 0 .22rem; color: var(--muted); font-size: .84rem; font-weight:
   .nav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .observer-vip { align-items: flex-start; flex-direction: column; }
   .subscription-preview .detail-list { grid-template-columns: minmax(0, 4fr) minmax(0, 3fr); }
+  .cluster-review .detail-list { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }

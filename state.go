@@ -27,6 +27,7 @@ type jobView struct {
 
 type job struct {
 	jobView
+	Interface string            `json:"interface,omitempty"`
 	Revisions map[string]string `json:"revisions,omitempty"`
 	Receipts  []receipt         `json:"receipts,omitempty"`
 }

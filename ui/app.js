@@ -4,6 +4,7 @@ const get = (id) => document.getElementById(id);
 const sections = {
   wireguard: "WireGuard",
   mihomo: "Mihomo",
+  cluster: "Кластер",
   monitoring: "Мониторинг",
   jobs: "Журнал операций",
 };
@@ -13,6 +14,8 @@ const operations = {
   "mihomo.install": "Установить Mihomo",
   "mihomo.rules": "Изменить правила Mihomo",
   "mihomo.subscription": "Управление VPN-подписками",
+  "cluster.adopt": "Подключение готового кластера",
+  "cluster.create": "Создание кластера",
 };
 const subscriptionActions = {
   upsert: "Сохранить VPN-подписку",
@@ -59,6 +62,22 @@ const telegramDelivery = {
   failed: ["Ошибка отправки в Telegram", "error"],
   pending: ["Ожидает отправки в Telegram", "warn"],
 };
+const clusterModes = {
+  adopt: {
+    label: "Подключение готового кластера",
+    help: "Аддон обнаружит владельца VIP и добавит резервный узел для чтения. Настройки Keepalived и WireGuard сохранятся.",
+  },
+  create: {
+    label: "Создание кластера с новым VIP",
+    help: "Укажите свободный IPv4 в подсети обеих машин. Подойдёт настроенный на обеих машинах WireGuard или интерфейс wg-nx, созданный через аддон для переноса на резерв.",
+  },
+};
+const clusterStatuses = {
+  ready: ["VIP назначен", "ok"],
+  double_owner: ["VIP на двух узлах", "error"],
+  no_owner: ["VIP отсутствует", "error"],
+  unknown: ["Владелец VIP неизвестен", "warn"],
+};
 const state = {
   hosts: [],
   cluster: null,
@@ -76,6 +95,12 @@ const state = {
   probePending: false,
   editorPending: false,
   rollbackPending: false,
+  clusterStatus: null,
+  clusterStatusPending: false,
+  clusterPending: false,
+  clusterKey: null,
+  clusterPlan: null,
+  clusterPlanTimer: null,
 };
 const missing = "—";
 
@@ -229,6 +254,253 @@ function renderShell() {
     }
   }
   syncMonitoring();
+  if (section === "cluster") void refreshCluster();
+}
+
+function renderCluster() {
+  const status = state.clusterStatus;
+  const board = get("cluster-status");
+  get("start-cluster").hidden = status?.configured !== false;
+  if (status?.configured !== true) {
+    const heading = state.clusterStatusPending ? "Получаем состояние…" : status ? "Резервный узел ещё не подключён" : "Состояние кластера недоступно";
+    board.replaceChildren(element("h2", "", heading));
+    return;
+  }
+
+  const [caption, tone] = clusterStatuses[status.status] ?? clusterStatuses.unknown;
+  const heading = element("header", "cluster-summary-heading");
+  heading.append(element("h2", "", "Кластер подключён"), tag(caption, tone));
+  board.replaceChildren(heading, detailList([
+    ["VIP", status.vip && element("code", "", status.vip)],
+    ["Владелец VIP", status.owner && hostName(status.owner)],
+    ["Узлы", values(status.hosts).map(hostName)],
+    ["Интерфейс WireGuard", status.interface],
+    ["Режим", clusterModes[status.mode]?.label],
+    ["Доступ к резервному узлу", status.standby_read_only === true ? "Только чтение" : null],
+  ]));
+}
+
+async function refreshCluster(quiet = false) {
+  if (state.clusterStatusPending) return;
+  state.clusterStatusPending = true;
+  let changed = true;
+  if (!quiet) {
+    get("start-cluster").disabled = true;
+    notice("cluster-status-error");
+    renderCluster();
+  }
+  try {
+    const status = await api("/api/cluster", undefined, AbortSignal.timeout(20000));
+    changed = JSON.stringify(state.clusterStatus) !== JSON.stringify(status);
+    state.clusterStatus = status;
+    notice("cluster-status-error");
+  } catch (error) {
+    if (state.clusterStatus?.configured) {
+      state.clusterStatus = { ...state.clusterStatus, owner: "", status: "unknown" };
+    } else {
+      state.clusterStatus = null;
+    }
+    notice("cluster-status-error", error.name === "TimeoutError" ? "Проверка владельца VIP заняла больше 20 секунд." : errorText(error));
+  } finally {
+    state.clusterStatusPending = false;
+    get("start-cluster").disabled = false;
+    if (!quiet || changed) renderCluster();
+  }
+}
+
+function syncCluster() {
+  if (state.clusterStatus?.configured && !get("view-cluster").hidden && !document.hidden && !get("cluster-editor").open) {
+    void refreshCluster(true);
+  }
+}
+
+function clusterField(name) {
+  return get("cluster-form").elements.namedItem(name);
+}
+
+function updateClusterMode() {
+  const mode = clusterField("mode").value;
+  get("cluster-mode-help").textContent = clusterModes[mode].help;
+  get("cluster-vrid-field").hidden = mode !== "create";
+  clusterField("vrid").disabled = mode !== "create";
+}
+
+function updateClusterConfirmation() {
+  get("cluster-preview-button").disabled = state.clusterPending || !state.clusterKey || !get("cluster-confirm-key").checked;
+}
+
+function resetClusterKey() {
+  state.clusterKey = null;
+  get("cluster-key-panel").hidden = true;
+  get("cluster-fingerprint").textContent = "";
+  get("cluster-confirm-key").checked = false;
+  updateClusterConfirmation();
+}
+
+function clusterAddress() {
+  return { address: clusterField("address").value.trim(), port: Number(clusterField("port").value) };
+}
+
+async function readClusterKey() {
+  if (state.clusterPending) return;
+  if (!clusterField("address").reportValidity() || !clusterField("port").reportValidity()) return;
+  const target = clusterAddress();
+  state.clusterPending = true;
+  resetClusterKey();
+  notice("cluster-preview-error");
+  setBusy("cluster-probe-key", true, "Получаем отпечаток…");
+  try {
+    const result = await api("/api/cluster/host-key", target);
+    const current = clusterAddress();
+    if (current.address !== target.address || current.port !== target.port) return;
+    if (typeof result.host_key !== "string" || typeof result.fingerprint !== "string" || !result.fingerprint.startsWith("SHA256:")) {
+      throw new Error("Сервер не вернул отпечаток SSH.");
+    }
+    state.clusterKey = { ...target, key: result.host_key };
+    get("cluster-fingerprint").textContent = result.fingerprint;
+    get("cluster-key-panel").hidden = false;
+    get("cluster-confirm-key").focus();
+  } catch (error) {
+    notice("cluster-preview-error", errorText(error));
+  } finally {
+    state.clusterPending = false;
+    setBusy("cluster-probe-key", false);
+    updateClusterConfirmation();
+  }
+}
+
+function clearClusterPlan() {
+  state.clusterPlan = null;
+  clearTimeout(state.clusterPlanTimer);
+  state.clusterPlanTimer = null;
+}
+
+function showClusterForm() {
+  clearClusterPlan();
+  get("cluster-preview").hidden = true;
+  get("cluster-form").hidden = false;
+  notice("cluster-preview-error");
+  notice("cluster-apply-error");
+}
+
+function openClusterWizard() {
+  if (state.clusterStatus?.configured !== false) return;
+  get("cluster-form").reset();
+  const local = state.hosts.find((host) => host.local === true);
+  const interfaces = values(inventory(local?.id).wireguard?.interfaces);
+  if (interfaces.length === 1 && typeof interfaces[0].name === "string") {
+    clusterField("interface").value = interfaces[0].name;
+  }
+  resetClusterKey();
+  updateClusterMode();
+  showClusterForm();
+  get("cluster-editor").showModal();
+}
+
+function showClusterPlan(plan) {
+  const mode = clusterModes[plan.mode];
+  const expires = Date.parse(plan.expires_at);
+  if (typeof plan.id !== "string" || !plan.id || !mode || !Number.isFinite(expires) || expires <= Date.now()) {
+    throw new Error("Сервер не вернул действующий план.");
+  }
+  state.clusterPlan = { id: plan.id, expires };
+  const summary = detailList([
+    ["Режим", mode.label],
+    ["Машина с аддоном", plan.primary_address],
+    ["Вторая машина", plan.address],
+    ["VIP", plan.vip],
+    ["Владелец VIP", plan.owner ? (plan.owner === "standby" ? "Вторая машина" : hostName(plan.owner)) : null],
+    ["Интерфейс WireGuard", plan.interface],
+    ["Идентификатор VRRP", plan.mode === "create" ? plan.vrid : null],
+  ]);
+  const steps = values(plan.steps).filter((step) => typeof step === "string");
+  const actions = element("ol", "cluster-steps");
+  actions.append(...steps.map((step) => element("li", "", step)));
+  const detail = get("cluster-preview-details");
+  detail.replaceChildren(summary);
+  if (actions.childElementCount) detail.append(actions);
+  get("cluster-plan-deadline").textContent = "Подтвердите до " + formatDate(expires, observationTime) + ".";
+  setBusy("cluster-apply-button", false);
+  get("cluster-form").hidden = true;
+  get("cluster-preview").hidden = false;
+  get("cluster-preview-heading").focus();
+  state.clusterPlanTimer = setTimeout(() => {
+    if (state.clusterPending || state.clusterPlan?.id !== plan.id) return;
+    clearClusterPlan();
+    get("cluster-apply-button").disabled = true;
+    notice("cluster-apply-error", "Срок действия плана истёк. Вернитесь к форме и повторите проверку.");
+  }, expires - Date.now());
+}
+
+async function previewCluster(event) {
+  event.preventDefault();
+  if (state.clusterPending || !state.clusterKey || !get("cluster-confirm-key").checked) return;
+  const target = clusterAddress();
+  if (target.address !== state.clusterKey.address || target.port !== state.clusterKey.port) {
+    resetClusterKey();
+    return;
+  }
+  const file = clusterField("private_key").files[0];
+  if (!file || file.size === 0 || file.size > 16384) {
+    notice("cluster-preview-error", "Выберите файл приватного SSH-ключа размером до 16 КиБ.");
+    return;
+  }
+  const mode = clusterField("mode").value;
+  const request = {
+    ...target,
+    mode,
+    user: clusterField("user").value.trim(),
+    host_key: state.clusterKey.key,
+    primary_address: clusterField("primary_address").value.trim(),
+    vip: clusterField("vip").value.trim(),
+    interface: clusterField("interface").value.trim(),
+  };
+  if (mode === "create") request.vrid = Number(clusterField("vrid").value);
+  state.clusterPending = true;
+  clusterField("private_key").value = "";
+  notice("cluster-preview-error");
+  setBusy("cluster-preview-button", true, "Проверяем…");
+  get("cluster-probe-key").disabled = true;
+  for (const group of get("cluster-form").querySelectorAll("fieldset")) group.disabled = true;
+  try {
+    request.private_key = await file.text();
+    const pending = api("/api/cluster/preview", request);
+    delete request.private_key;
+    const plan = await pending;
+    if (get("cluster-editor").open) showClusterPlan(plan);
+  } catch (error) {
+    notice("cluster-preview-error", errorText(error));
+  } finally {
+    state.clusterPending = false;
+    for (const group of get("cluster-form").querySelectorAll("fieldset")) group.disabled = false;
+    get("cluster-probe-key").disabled = false;
+    setBusy("cluster-preview-button", false);
+    updateClusterConfirmation();
+  }
+}
+
+async function applyCluster() {
+  if (state.clusterPending || !state.clusterPlan || state.clusterPlan.expires <= Date.now()) return;
+  const { id } = state.clusterPlan;
+  clearClusterPlan();
+  state.clusterPending = true;
+  get("cluster-back").disabled = true;
+  setBusy("cluster-apply-button", true, "Подключаем…");
+  notice("cluster-apply-error");
+  try {
+    state.clusterStatus = await api("/api/cluster/apply", { id });
+    get("cluster-editor").close();
+    renderCluster();
+    void refresh();
+  } catch (error) {
+    notice("cluster-apply-error", errorText(error));
+    void refresh();
+  } finally {
+    state.clusterPending = false;
+    get("cluster-back").disabled = false;
+    setBusy("cluster-apply-button", false);
+    get("cluster-apply-button").disabled = true;
+  }
 }
 
 function renderHosts() {
@@ -238,6 +510,7 @@ function renderHosts() {
     const card = element("article", wireguard ? "host-card" : "host-card unavailable");
     const head = element("div", "host-head");
     head.append(element("h3", "", host.label || host.id));
+    if (host.read_only === true) head.append(tag("Только чтение"));
     if (wireguard?.vip_owner === true || wireguard?.vip_owner === host.id) head.append(tag("Владелец VIP", "ok"));
     if (!wireguard && state.loaded) head.append(tag("WireGuard недоступен", "warn"));
     card.append(head);
@@ -563,6 +836,7 @@ function renderSubscriptions(host, mihomo) {
   const info = element("div");
   info.append(element("h3", "", "VPN-подписки"));
   const managed = mihomo.subscriptions_managed === true;
+  const editable = managed && host.read_only !== true;
   const subscriptions = values(mihomo.subscriptions);
   const actions = element("div", "actions");
   if (managed && Object.hasOwn(subscriptionRoutes, mihomo.route)) {
@@ -570,10 +844,10 @@ function renderSubscriptions(host, mihomo) {
     route.append(element("span", "muted", "Маршрут управляемых правил"), tag(subscriptionRoutes[mihomo.route], mihomo.route === "vpn" ? "ok" : ""));
     info.append(route);
   }
-  if (managed) {
+  if (editable) {
     if (subscriptions.length) actions.append(button("Изменить маршрут", () => openOperation("mihomo.subscription", host.id, { action: "route" })));
     actions.append(button("Добавить подписку", () => openOperation("mihomo.subscription", host.id, { action: "upsert" }), "button primary compact"));
-  } else {
+  } else if (!managed) {
     info.append(element("p", "muted", "Изменения доступны для установок под управлением NX Network Admin."));
   }
   head.append(info, actions);
@@ -601,7 +875,7 @@ function renderSubscriptions(host, mihomo) {
       description.append(element("p", "muted", caption));
     }
     row.append(description);
-    if (managed) {
+    if (editable) {
       const rowActions = element("div", "actions");
       for (const [action, label] of [["refresh", "Обновить"], ["upsert", "Заменить ссылку"], ["delete", "Удалить"]]) {
         const control = button(label, () => openOperation("mihomo.subscription", host.id, { action, name: item.name }));
@@ -627,6 +901,7 @@ function renderMihomo() {
     title.append(element("h2", "", host.label || host.id));
     if (mihomo?.installed && mihomo.version) title.append(element("p", "mono", mihomo.version));
     head.append(title);
+    if (host.read_only === true) head.append(tag("Только чтение"));
     if (!mihomo) head.append(tag("Нет данных", "warn"));
     else head.append(mihomo.installed ? tag("Установлен", "ok") : tag("Не установлен"));
     article.append(head);
@@ -652,7 +927,7 @@ function renderMihomo() {
       }
       const actions = element("td");
       const actionGroup = element("div", "actions");
-      if (provider.editable !== false && Array.isArray(provider.rules)) {
+      if (host.read_only !== true && provider.editable !== false && Array.isArray(provider.rules)) {
         actionGroup.append(button("Изменить", () => openOperation("mihomo.rules", host.id, provider)));
       }
       actionGroup.append(button("Проверить", () => openProbe(host.id, provider.name)));
@@ -709,6 +984,7 @@ async function refresh() {
   notice("main-error");
 
   await Promise.all([
+    !get("view-cluster").hidden && refreshCluster(),
     (async () => {
       try {
         const data = await api("/api/hosts");
@@ -735,6 +1011,7 @@ async function refresh() {
         renderHosts();
         renderPeers();
         renderMihomo();
+        if (!get("view-cluster").hidden) renderCluster();
         if (monitoringVisible()) renderMonitoring();
         renderActions();
       }
@@ -760,11 +1037,12 @@ async function refresh() {
 }
 
 function eligibleHosts(kind) {
-  return state.hosts.filter(({ id, kind: hostKind }) => {
+  return state.hosts.filter(({ id, kind: hostKind, local, read_only: readOnly }) => {
+    if (readOnly === true) return false;
     const data = inventory(id);
     switch (kind) {
       case "wg.peer": return values(data.wireguard?.interfaces).length > 0;
-      case "wg.interface": return hostKind === "apu" && Boolean(data.wireguard);
+      case "wg.interface": return (hostKind === "apu" || local === true) && Boolean(data.wireguard);
       case "mihomo.install": return data.mihomo?.installed === false;
       case "mihomo.rules": return data.mihomo?.installed === true;
       case "mihomo.subscription": return data.mihomo?.installed === true && data.mihomo.subscriptions_managed === true;
@@ -1338,7 +1616,10 @@ function renderProbeProviders() {
 }
 
 function probeHosts() {
-  return eligibleHosts("mihomo.rules").filter((host) => values(inventory(host.id).mihomo?.providers).length);
+  return state.hosts.filter((host) => {
+    const mihomo = inventory(host.id).mihomo;
+    return mihomo?.installed === true && values(mihomo.providers).length > 0;
+  });
 }
 
 function openProbe(host = "", provider = "") {
@@ -1385,6 +1666,7 @@ const busyDialogs = new Map([
   ["editor", "editorPending"],
   ["probe", "probePending"],
   ["rollback", "rollbackPending"],
+  ["cluster-editor", "clusterPending"],
 ]);
 
 for (const action of document.querySelectorAll("[data-close]")) {
@@ -1413,8 +1695,16 @@ get("editor").addEventListener("close", () => {
   get("preview-client").replaceChildren();
   get("preview-hosts").replaceChildren();
 });
+get("cluster-editor").addEventListener("close", () => {
+  get("cluster-form").reset();
+  resetClusterKey();
+  clearClusterPlan();
+  get("cluster-preview-details").replaceChildren();
+});
 window.addEventListener("pagehide", () => {
   if (get("receipt").open) get("receipt").close();
+  if (get("cluster-editor").open) get("cluster-editor").close();
+  clusterField("private_key").value = "";
   const url = get("subscription-url");
   if (url) url.value = "";
   clearProfile();
@@ -1422,6 +1712,8 @@ window.addEventListener("pagehide", () => {
 window.addEventListener("hashchange", renderShell);
 document.addEventListener("visibilitychange", syncMonitoring);
 window.setInterval(syncMonitoring, observerRefreshMs);
+document.addEventListener("visibilitychange", syncCluster);
+window.setInterval(syncCluster, observerRefreshMs);
 get("refresh").addEventListener("click", refresh);
 get("interface-filter").addEventListener("change", renderPeers);
 get("peer-search").addEventListener("input", renderPeers);
@@ -1433,6 +1725,18 @@ get("confirm-rollback").addEventListener("click", rollback);
 get("open-probe").addEventListener("click", () => openProbe());
 get("probe-host").addEventListener("change", renderProbeProviders);
 get("probe-form").addEventListener("submit", probe);
+get("start-cluster").addEventListener("click", openClusterWizard);
+get("cluster-mode").addEventListener("change", updateClusterMode);
+clusterField("address").addEventListener("input", resetClusterKey);
+clusterField("port").addEventListener("input", resetClusterKey);
+get("cluster-probe-key").addEventListener("click", readClusterKey);
+get("cluster-confirm-key").addEventListener("change", updateClusterConfirmation);
+get("cluster-form").addEventListener("submit", previewCluster);
+get("cluster-back").addEventListener("click", () => {
+  showClusterForm();
+  clusterField("private_key").focus();
+});
+get("cluster-apply-button").addEventListener("click", applyCluster);
 
 renderShell();
 renderHosts();

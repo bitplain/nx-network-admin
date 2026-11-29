@@ -19,6 +19,7 @@
       <nav class="nav" aria-label="Управление сетью">
         <a href="#wireguard" class="nav-item" data-section="wireguard" aria-current="page"><span class="nav-icon icon-tunnel" aria-hidden="true"></span>WireGuard</a>
         <a href="#mihomo" class="nav-item" data-section="mihomo"><span class="nav-icon icon-rules" aria-hidden="true"></span>Mihomo</a>
+        <a href="#cluster" class="nav-item" data-section="cluster"><span class="nav-icon icon-cluster" aria-hidden="true"></span>Кластер</a>
         <a href="#monitoring" class="nav-item" data-section="monitoring"><span class="nav-icon icon-monitor" aria-hidden="true"></span>Мониторинг</a>
         <a href="#jobs" class="nav-item" data-section="jobs"><span class="nav-icon icon-journal" aria-hidden="true"></span>Журнал</a>
       </nav>
@@ -67,6 +68,14 @@
           </header>
           <div id="mihomo-hosts" class="mihomo-hosts"></div>
         </section>
+        <section id="view-cluster" aria-labelledby="title-cluster" hidden>
+          <header class="section-header">
+            <div><h1 id="title-cluster">Кластер</h1><p>Два узла WireGuard с общим виртуальным IP.</p></div>
+            <button class="button primary" id="start-cluster" type="button" hidden>Добавить резервный узел</button>
+          </header>
+          <p id="cluster-status-error" class="notice danger" role="alert" hidden></p>
+          <article class="board cluster-board" id="cluster-status" aria-label="Состояние кластера" aria-live="polite"></article>
+        </section>
         <section id="view-monitoring" aria-labelledby="title-monitoring" hidden>
           <header class="section-header">
             <div>
@@ -101,6 +110,70 @@
       </div>
     </main>
   </div>
+
+  <dialog id="cluster-editor" aria-labelledby="cluster-heading">
+    <header class="dialog-head">
+      <h2 id="cluster-heading">Добавление резервного узла</h2>
+      <button class="button quiet compact dialog-close" type="button" data-close="cluster-editor" aria-label="Закрыть">×</button>
+    </header>
+    <div class="dialog-body">
+      <form id="cluster-form" autocomplete="off">
+        <fieldset class="cluster-fields">
+          <legend>Топология</legend>
+          <div class="form-grid">
+            <label class="span-all">Режим
+              <select name="mode" id="cluster-mode" aria-describedby="cluster-mode-help">
+                <option value="adopt">Подключить готовый кластер</option>
+                <option value="create">Создать кластер с новым VIP</option>
+              </select>
+              <small class="help" id="cluster-mode-help"></small>
+            </label>
+            <label>IPv4 машины с аддоном<input name="primary_address" placeholder="192.168.1.20" inputmode="decimal" maxlength="15" required></label>
+            <label>Виртуальный IPv4<input name="vip" placeholder="192.168.1.19" inputmode="decimal" maxlength="15" required></label>
+            <label>Интерфейс WireGuard<input name="interface" value="wg0" maxlength="15" spellcheck="false" required></label>
+            <label id="cluster-vrid-field" hidden>Идентификатор VRRP<input name="vrid" type="number" value="51" min="1" max="255" required disabled></label>
+          </div>
+        </fieldset>
+        <fieldset class="cluster-fields">
+          <legend>Резервная машина</legend>
+          <div class="form-grid">
+            <label>IPv4 второй машины<input name="address" placeholder="192.168.1.21" inputmode="decimal" maxlength="15" required></label>
+            <label>Порт SSH<input name="port" type="number" value="22" min="1" max="65535" required></label>
+            <label class="span-all">Пользователь SSH<input name="user" value="root" maxlength="32" spellcheck="false" required>
+              <small class="help">Подходит root или пользователь с sudo без запроса пароля.</small>
+            </label>
+          </div>
+          <div class="cluster-key-check">
+            <button class="button quiet" id="cluster-probe-key" type="button">Получить отпечаток</button>
+            <div id="cluster-key-panel" class="preview-node" hidden>
+              <p>Сравните отпечаток с проверенным ключом резервной машины.</p>
+              <code id="cluster-fingerprint" aria-live="polite"></code>
+              <div class="check-list"><label><input type="checkbox" id="cluster-confirm-key"> Я сверил отпечаток SSH с резервной машиной</label></div>
+            </div>
+          </div>
+          <label class="cluster-key-file">Приватный SSH-ключ
+            <input type="file" name="private_key" required>
+            <small class="help">Файл ключа без парольной фразы, до 16 КиБ. Доступ используется для установки агента.</small>
+          </label>
+        </fieldset>
+        <p class="notice danger" id="cluster-preview-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button class="button quiet" type="button" data-close="cluster-editor">Отмена</button>
+          <button class="button primary" type="submit" id="cluster-preview-button" disabled>Предпросмотр</button>
+        </div>
+      </form>
+      <section id="cluster-preview" aria-labelledby="cluster-preview-heading" hidden>
+        <h3 id="cluster-preview-heading" tabindex="-1">План подключения</h3>
+        <div id="cluster-preview-details" class="preview-node cluster-review"></div>
+        <p id="cluster-plan-deadline" class="help"></p>
+        <p class="notice danger" id="cluster-apply-error" role="alert" hidden></p>
+        <div class="dialog-actions">
+          <button class="button quiet" type="button" id="cluster-back">Назад</button>
+          <button class="button primary" type="button" id="cluster-apply-button">Подтвердить и применить</button>
+        </div>
+      </section>
+    </div>
+  </dialog>
 
   <dialog id="editor" aria-labelledby="editor-heading">
     <header class="dialog-head">

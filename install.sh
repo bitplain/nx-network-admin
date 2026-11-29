@@ -70,6 +70,7 @@ import fcntl
 import getpass
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import os
@@ -98,6 +99,8 @@ ACCOUNT = "nx-network-admin"
 UNIT = ACCOUNT + ".service"
 UNIT_PATH = Path("/etc/systemd/system") / UNIT
 BINARY_PATH = Path("/usr/local/sbin") / ACCOUNT
+BUNDLE_DIR = Path("/opt") / ACCOUNT
+CLUSTER_BUNDLE = BUNDLE_DIR / "cluster-bundle.tar.gz"
 CONFIG_DIR = Path("/etc") / ACCOUNT
 STATE_DIR = Path("/var/lib") / ACCOUNT
 CONFIG = CONFIG_DIR / "controller.json"
@@ -133,6 +136,8 @@ LIMITS = {
 }
 OPTIONAL_LIMITS = {
     "host/adopt.py": 64 * 1024,
+    "host/cluster.py": 128 * 1024,
+    "host/cluster_wg.py": 128 * 1024,
     "host/subscriptions.py": 256 * 1024,
     "THIRD_PARTY_NOTICES.txt": 256 * 1024,
     "install-observer.sh": 128 * 1024,
@@ -158,7 +163,7 @@ def parse_arguments():
         argv = [os.fsdecode(value) for value in options.read().split(b"\0")[:-1]]
     parser = InstallArgumentParser(prog="install.sh", allow_abbrev=False)
     parser.add_argument("--method", choices=("script",), default="script")
-    parser.add_argument("--version", metavar="TAG", help="release tag, such as v0.1.2")
+    parser.add_argument("--version", metavar="TAG", help="release tag, such as v0.1.3")
     parser.add_argument("--binary-file", metavar="ARCHIVE", help="install a local release archive")
     parser.add_argument("--sha256", metavar="DIGEST", help="trusted SHA-256 of the release archive")
     parser.add_argument("--opt", action="append", default=[], metavar="KEY=VALUE", help="NX wizard option")
@@ -176,7 +181,7 @@ def parse_arguments():
     if args.purge and not args.uninstall:
         raise InstallError("--purge requires --uninstall")
     if args.version is not None and not TAG.fullmatch(args.version):
-        raise InstallError("Use a release tag such as v0.1.2")
+        raise InstallError("Use a release tag such as v0.1.3")
     if args.sha256 is not None and not DIGEST.fullmatch(args.sha256):
         raise InstallError("Expected a 64-character SHA-256 digest")
     if args.binary_file and not args.sha256:
@@ -347,6 +352,24 @@ def verify_package(package, version):
         raise InstallError("Release archive version did not match the requested tag")
     print(f"NX Network Admin {installed}", flush=True)
     return binary
+
+
+def cluster_bundle(package):
+    names = ["install-host.sh"]
+    names.extend(name for name in LIMITS.keys() | OPTIONAL_LIMITS.keys()
+                 if name.startswith("host/") and (package / name).is_file())
+    files = {name: (package / name).read_bytes() for name in sorted(names)}
+    files["SHA256SUMS"] = "".join(
+        f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()
+    ).encode()
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w:gz", format=tarfile.USTAR_FORMAT) as archive:
+        for name, data in files.items():
+            entry = tarfile.TarInfo(name)
+            entry.mode = 0o755 if name == "install-host.sh" else 0o644
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    return output.getvalue()
 
 
 def parse_origin(value, schemes):
@@ -712,7 +735,13 @@ def prepare_local_policy(preflight, package, stage):
         finally:
             sys.path.pop(0)
     else:
-        policy = {"writes_enabled": True, "wg": {"interfaces": []}, "mihomo": {"allow_install": True}}
+        policy = {
+            "writes_enabled": True, "wg": {"interfaces": []},
+            "mihomo": {"allow_install": True},
+        }
+        if (package / "host/cluster.py").is_file():
+            policy["cluster"] = {"allow_create": True}
+            policy["wg"]["allow_new_interfaces"] = True
     path = stage / "host-policy.json"
     path.write_text(json.dumps(policy, indent=2) + "\n")
     return path, policy
@@ -736,6 +765,8 @@ def remove_controller(purge):
         raise InstallError("The systemd unit is not an NX Network Admin installation")
     if BINARY_PATH.exists() or BINARY_PATH.is_symlink():
         read_private(BINARY_PATH)
+    if trusted_directory(BUNDLE_DIR, 0) and present(CLUSTER_BUNDLE):
+        read_private(CLUSTER_BUNDLE)
     removals = []
     if purge:
         try:
@@ -750,6 +781,7 @@ def remove_controller(purge):
         UNIT_PATH.unlink()
         run("systemctl", "daemon-reload")
     BINARY_PATH.unlink(missing_ok=True)
+    CLUSTER_BUNDLE.unlink(missing_ok=True)
     if LOCAL_SUDO.is_file() and read_private(LOCAL_SUDO) == LOCAL_SUDO_CONTENTS:
         LOCAL_SUDO.unlink()
     for path in removals:
@@ -766,6 +798,8 @@ def install_controller(args, stage, package, preflight):
         policy_file, policy = prepare_local_policy(preflight, package, stage)
         if policy_file is not None:
             helper_options = ["--policy", policy_file]
+        if (package / "host/cluster.py").is_file() and preflight[0] == "fresh" and policy.get("cluster", {}).get("allow_create") is True:
+            helper_options.append("--cluster-dependencies")
         provision_mihomo = should_install_mihomo(args, preflight[0], policy)
         print(f"Local Mihomo: {preflight[0]}", flush=True)
     env, new_claim = environment(args)
@@ -817,11 +851,16 @@ def install_controller(args, stage, package, preflight):
         raise InstallError("Service account has an unexpected home")
     trusted_directory(STATE_DIR, account.pw_uid)
     trusted_directory(CONFIG_DIR, 0)
+    if not trusted_directory(BUNDLE_DIR, 0):
+        BUNDLE_DIR.mkdir(mode=0o755)
+        BUNDLE_DIR.chmod(0o755)
     run("install", "-d", "-o", ACCOUNT, "-g", ACCOUNT, "-m", "0700", STATE_DIR)
     run("install", "-d", "-o", "root", "-g", ACCOUNT, "-m", "0750", CONFIG_DIR)
     if provision_mihomo:
         install_mihomo()
     updates[BINARY_PATH] = (binary.read_bytes(), 0o755)
+    if (package / "host/cluster.py").is_file():
+        updates[CLUSTER_BUNDLE] = (cluster_bundle(package), 0o644)
     updates[UNIT_PATH] = ((package / UNIT).read_bytes(), 0o644)
     previous = {}
     for path in updates:

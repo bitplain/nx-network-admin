@@ -1,6 +1,9 @@
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -65,6 +68,22 @@ class InstallDetectionTest(unittest.TestCase):
 
     def test_fresh_requires_absence_of_artifacts_and_unit(self):
         self.assertEqual(self.detect()[0], "fresh")
+
+    def test_standby_bundle_contains_only_expected_public_release_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            package = Path(temp)
+            (package / "host").mkdir()
+            (package / "host/cluster.py").write_bytes(b"cluster")
+            (package / "install-host.sh").write_bytes(b"#!/bin/sh\n")
+            (package / "ignored").write_bytes(b"not a package member")
+            raw = self.installer["cluster_bundle"](package)
+            with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+                self.assertEqual(set(archive.getnames()), {"host/cluster.py", "install-host.sh", "SHA256SUMS"})
+                self.assertEqual(archive.getmember("install-host.sh").mode, 0o755)
+                self.assertEqual(archive.getmember("host/cluster.py").mode, 0o644)
+                sums = self.installer["checksum_entries"](archive.extractfile("SHA256SUMS").read())
+                self.assertEqual(sums["host/cluster.py"], hashlib.sha256(b"cluster").hexdigest())
+                self.assertEqual(sums["install-host.sh"], hashlib.sha256(b"#!/bin/sh\n").hexdigest())
 
     def test_malformed_ownership_marker_is_ambiguous(self):
         self.owner.write_text("{}")

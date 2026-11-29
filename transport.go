@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -37,18 +38,21 @@ type host struct {
 	KnownHosts string `json:"known_hosts,omitempty"`
 }
 
+type clusterConfig struct {
+	Hosts     []string `json:"hosts"`
+	Interface string   `json:"interface"`
+	VIP       string   `json:"vip,omitempty"`
+}
+
 type settings struct {
-	Listen       string `json:"listen"`
-	TLSCert      string `json:"tls_cert"`
-	TLSKey       string `json:"tls_key"`
-	Username     string `json:"username"`
-	PasswordHash string `json:"password_hash"`
-	StateDir     string `json:"state_dir"`
-	Hosts        []host `json:"hosts"`
-	Cluster      struct {
-		Hosts     []string `json:"hosts"`
-		Interface string   `json:"interface"`
-	} `json:"cluster"`
+	Listen       string        `json:"listen"`
+	TLSCert      string        `json:"tls_cert"`
+	TLSKey       string        `json:"tls_key"`
+	Username     string        `json:"username"`
+	PasswordHash string        `json:"password_hash"`
+	StateDir     string        `json:"state_dir"`
+	Hosts        []host        `json:"hosts"`
+	Cluster      clusterConfig `json:"cluster"`
 }
 
 func privateConfig(filename string) (settings, error) {
@@ -135,6 +139,8 @@ func callAgent(ctx context.Context, h host, op string, args map[string]any, dest
 		limit = 4 * time.Minute
 	} else if op == "mihomo.rules.apply" || op == "mihomo.rollback" || op == "mihomo.subscription.apply" ||
 		op == "mihomo.subscription.preview" {
+		limit = 90 * time.Second
+	} else if strings.HasPrefix(op, "cluster.") && op != "cluster.inspect" {
 		limit = 90 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)

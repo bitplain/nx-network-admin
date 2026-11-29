@@ -87,6 +87,7 @@ func uiAsset(w http.ResponseWriter, name, contentType string) {
 }
 
 func (c *controller) routes(mux *http.ServeMux) {
+	c.clusterRoutes(mux)
 	mux.HandleFunc("GET /{$}", c.admin(func(w http.ResponseWriter, _ *http.Request) {
 		uiAsset(w, "index.html", "text/html; charset=utf-8")
 	}))
@@ -98,22 +99,25 @@ func (c *controller) routes(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("GET /api/hosts", c.admin(func(w http.ResponseWriter, _ *http.Request) {
 		type publicHost struct {
-			ID    string `json:"id"`
-			Label string `json:"label"`
-			Kind  string `json:"kind"`
+			ID       string `json:"id"`
+			Label    string `json:"label"`
+			Kind     string `json:"kind"`
+			Local    bool   `json:"local,omitempty"`
+			ReadOnly bool   `json:"read_only,omitempty"`
 		}
-		hosts := make([]publicHost, 0, len(c.cfg.Hosts))
-		for _, h := range c.cfg.Hosts {
-			hosts = append(hosts, publicHost{h.ID, h.Label, h.Kind})
+		registered := c.registeredHosts()
+		hosts := make([]publicHost, 0, len(registered))
+		for _, h := range registered {
+			hosts = append(hosts, publicHost{h.ID, h.Label, h.Kind, h.Transport == "local", c.standbyReadOnly(h.ID)})
 		}
 		response := map[string]any{"hosts": hosts}
-		if len(c.cfg.Cluster.Hosts) > 0 {
-			response["cluster"] = c.cfg.Cluster
+		if pair := c.clusterConfig(); len(pair.Hosts) > 0 {
+			response["cluster"] = pair
 		}
 		replyJSON(w, http.StatusOK, response)
 	}))
 	mux.HandleFunc("GET /api/hosts/{id}/inventory", c.admin(func(w http.ResponseWriter, r *http.Request) {
-		h, ok := c.hosts[r.PathValue("id")]
+		h, ok := c.lookupHost(r.PathValue("id"))
 		if !ok {
 			replyError(w, http.StatusNotFound, errors.New("Хост не зарегистрирован"))
 			return
@@ -180,7 +184,7 @@ func (c *controller) routes(mux *http.ServeMux) {
 		if !readJSON(w, r, &req) {
 			return
 		}
-		h, ok := c.hosts[req.Host]
+		h, ok := c.lookupHost(req.Host)
 		if !ok || !idPattern.MatchString(req.Provider) || !dnsName.MatchString(req.Domain) {
 			replyError(w, http.StatusBadRequest, errors.New("Некорректные параметры проверки"))
 			return
@@ -244,7 +248,11 @@ func run(filename string) error {
 	})
 	mux := http.NewServeMux()
 	extension.Mount(mux)
-	newController(cfg, record, callAgent).routes(mux)
+	controller := newController(cfg, record, callAgent)
+	if err := controller.loadCluster(); err != nil {
+		return err
+	}
+	controller.routes(mux)
 	server := &http.Server{
 		Addr: cfg.Listen, Handler: security(mux), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 20 * time.Second, WriteTimeout: 9 * time.Minute, IdleTimeout: 45 * time.Second,
@@ -287,7 +295,7 @@ func hashPassword() error {
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "version" {
-		fmt.Println("0.1.2")
+		fmt.Println("0.1.3")
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "observe" {
