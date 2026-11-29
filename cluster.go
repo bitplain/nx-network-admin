@@ -85,6 +85,8 @@ type clusterView struct {
 	Owner           string   `json:"owner,omitempty"`
 	Status          string   `json:"status"`
 	StandbyReadOnly bool     `json:"standby_read_only,omitempty"`
+	ReadOnly        bool     `json:"read_only,omitempty"`
+	Unreachable     []string `json:"unreachable,omitempty"`
 }
 
 func realLANAddress(raw string) bool {
@@ -198,7 +200,7 @@ func clusterOwner(first, second bool, a, b string) (string, string) {
 
 func (c *controller) clusterStatus(ctx context.Context) clusterView {
 	pair := c.clusterConfig()
-	view := clusterView{Configured: len(pair.Hosts) == 2, Hosts: pair.Hosts, Interface: pair.Interface, VIP: pair.VIP, Status: "standalone"}
+	view := clusterView{Configured: len(pair.Hosts) == 2, Hosts: pair.Hosts, Interface: pair.Interface, VIP: pair.VIP, Status: "standalone", ReadOnly: c.cfg.ReadOnly}
 	if !view.Configured {
 		view.Hosts = []string{}
 		return view
@@ -233,6 +235,17 @@ func (c *controller) clusterStatus(ctx context.Context) clusterView {
 	}
 	if failures[0] == nil && failures[1] == nil {
 		view.Owner, view.Status = clusterOwner(active[0], active[1], pair.Hosts[0], pair.Hosts[1])
+	} else if c.cfg.ReadOnly {
+		for i, failure := range failures {
+			if failure != nil {
+				view.Unreachable = append(view.Unreachable, pair.Hosts[i])
+				continue
+			}
+			view.Status = "degraded"
+			if active[i] {
+				view.Owner = pair.Hosts[i]
+			}
+		}
 	}
 	return view
 }
@@ -570,7 +583,9 @@ func (c *controller) cloneClusterWG(ctx context.Context, input clusterInput, tar
 
 func (c *controller) clusterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/cluster", c.admin(func(w http.ResponseWriter, r *http.Request) {
-		replyJSON(w, http.StatusOK, c.clusterStatus(r.Context()))
+		ctx, cancel := c.inventoryContext(r.Context())
+		defer cancel()
+		replyJSON(w, http.StatusOK, c.clusterStatus(ctx))
 	}))
 	mux.HandleFunc("POST /api/cluster/host-key", c.admin(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

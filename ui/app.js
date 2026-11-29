@@ -74,12 +74,14 @@ const clusterModes = {
 };
 const clusterStatuses = {
   ready: ["VIP назначен", "ok"],
+  degraded: ["Доступен один узел", "warn"],
   double_owner: ["VIP на двух узлах", "error"],
   no_owner: ["VIP отсутствует", "error"],
   unknown: ["Владелец VIP неизвестен", "warn"],
 };
 const state = {
   hosts: [],
+  readOnly: null,
   cluster: null,
   inventory: new Map(),
   observers: new Map(),
@@ -140,6 +142,7 @@ async function api(path, body, signal) {
   const headers = { Accept: "application/json" };
   const options = { headers, credentials: "same-origin", cache: "no-store", signal };
   if (body !== undefined) {
+    if (state.readOnly !== false) throw new Error("Аддон работает в режиме чтения.");
     options.method = "POST";
     headers["Content-Type"] = "application/json";
     headers["X-NX-Network-Admin"] = "1";
@@ -260,7 +263,7 @@ function renderShell() {
 function renderCluster() {
   const status = state.clusterStatus;
   const board = get("cluster-status");
-  get("start-cluster").hidden = status?.configured !== false;
+  get("start-cluster").hidden = state.readOnly !== false || status?.read_only === true || status?.configured !== false;
   if (status?.configured !== true) {
     const heading = state.clusterStatusPending ? "Получаем состояние…" : status ? "Резервный узел ещё не подключён" : "Состояние кластера недоступно";
     board.replaceChildren(element("h2", "", heading));
@@ -272,8 +275,9 @@ function renderCluster() {
   heading.append(element("h2", "", "Кластер подключён"), tag(caption, tone));
   board.replaceChildren(heading, detailList([
     ["VIP", status.vip && element("code", "", status.vip)],
-    ["Владелец VIP", status.owner && hostName(status.owner)],
+    [status.status === "degraded" ? "VIP виден на узле" : "Владелец VIP", status.owner && hostName(status.owner)],
     ["Узлы", values(status.hosts).map(hostName)],
+    ["Нет ответа от", values(status.unreachable).map(hostName).join(", ")],
     ["Интерфейс WireGuard", status.interface],
     ["Режим", clusterModes[status.mode]?.label],
     ["Доступ к резервному узлу", status.standby_read_only === true ? "Только чтение" : null],
@@ -384,7 +388,7 @@ function showClusterForm() {
 }
 
 function openClusterWizard() {
-  if (state.clusterStatus?.configured !== false) return;
+  if (state.readOnly !== false || state.clusterStatus?.read_only === true || state.clusterStatus?.configured !== false) return;
   get("cluster-form").reset();
   const local = state.hosts.find((host) => host.local === true);
   const interfaces = values(inventory(local?.id).wireguard?.interfaces);
@@ -836,7 +840,7 @@ function renderSubscriptions(host, mihomo) {
   const info = element("div");
   info.append(element("h3", "", "VPN-подписки"));
   const managed = mihomo.subscriptions_managed === true;
-  const editable = managed && host.read_only !== true;
+  const editable = managed && state.readOnly === false && host.read_only !== true;
   const subscriptions = values(mihomo.subscriptions);
   const actions = element("div", "actions");
   if (managed && Object.hasOwn(subscriptionRoutes, mihomo.route)) {
@@ -913,7 +917,9 @@ function renderMihomo() {
       article.append(empty(message));
       return article;
     }
-    const [scroll, body] = makeTable(["Поставщик правил", "Группа", "Ревизия", "Последняя проверка", "Действия"], "Поставщики Mihomo, " + hostName(host.id));
+    const columns = ["Поставщик правил", "Группа", "Ревизия", "Последняя проверка"];
+    if (state.readOnly === false) columns.push("Действия");
+    const [scroll, body] = makeTable(columns, "Поставщики Mihomo, " + hostName(host.id));
     for (const provider of providers) {
       const row = body.insertRow();
       const name = element("td", "provider-cell");
@@ -925,14 +931,17 @@ function renderMihomo() {
       } else {
         name.textContent = provider.name;
       }
-      const actions = element("td");
-      const actionGroup = element("div", "actions");
-      if (host.read_only !== true && provider.editable !== false && Array.isArray(provider.rules)) {
-        actionGroup.append(button("Изменить", () => openOperation("mihomo.rules", host.id, provider)));
+      row.append(name, element("td", "", provider.group || missing), element("td", "mono", provider.revision || missing), element("td", "", formatDate(provider.checked_at)));
+      if (state.readOnly === false) {
+        const actions = element("td");
+        const actionGroup = element("div", "actions");
+        if (host.read_only !== true && provider.editable !== false && Array.isArray(provider.rules)) {
+          actionGroup.append(button("Изменить", () => openOperation("mihomo.rules", host.id, provider)));
+        }
+        actionGroup.append(button("Проверить", () => openProbe(host.id, provider.name)));
+        actions.append(actionGroup);
+        row.append(actions);
       }
-      actionGroup.append(button("Проверить", () => openProbe(host.id, provider.name)));
-      actions.append(actionGroup);
-      row.append(name, element("td", "", provider.group || missing), element("td", "mono", provider.revision || missing), element("td", "", formatDate(provider.checked_at)), actions);
     }
     article.append(scroll);
     return article;
@@ -969,9 +978,13 @@ function renderJobs() {
 }
 
 function renderActions() {
+  const canWrite = state.readOnly === false;
+  get("read-only-mode").hidden = state.readOnly !== true;
   for (const action of document.querySelectorAll("[data-operation]")) {
-    action.disabled = targetChoices(action.dataset.operation).length === 0;
+    action.hidden = !canWrite;
+    action.disabled = !canWrite || targetChoices(action.dataset.operation).length === 0;
   }
+  get("open-probe").hidden = !canWrite;
   get("open-probe").disabled = probeHosts().length === 0;
 }
 
@@ -988,6 +1001,8 @@ async function refresh() {
     (async () => {
       try {
         const data = await api("/api/hosts");
+        state.readOnly = data.read_only === true;
+        renderActions();
         const hosts = values(data.hosts).filter((host) => typeof host?.id === "string" && host.id);
         const entries = await Promise.all(hosts.map(async (host) => {
           try {
@@ -1001,6 +1016,7 @@ async function refresh() {
         state.inventory = new Map(entries);
         state.observers = new Map(entries.map(([id, entry]) => [id, observerResult(entry, state.observers.get(id))]));
       } catch (error) {
+        state.readOnly = null;
         state.hosts = [];
         state.cluster = null;
         state.inventory.clear();
@@ -1037,6 +1053,7 @@ async function refresh() {
 }
 
 function eligibleHosts(kind) {
+  if (state.readOnly !== false) return [];
   return state.hosts.filter(({ id, kind: hostKind, local, read_only: readOnly }) => {
     if (readOnly === true) return false;
     const data = inventory(id);
@@ -1574,7 +1591,7 @@ function openReceipt(job, profile, name) {
     section.append(detailBlock(job.receipt || job.results || job.verification || job.hosts));
     info.append(section);
   }
-  get("rollback-job").hidden = Boolean(profile) || !job.id || job.rollbackable !== true;
+  get("rollback-job").hidden = state.readOnly !== false || Boolean(profile) || !job.id || job.rollbackable !== true;
   renderProfile(profile, name);
   if (!get("receipt").open) get("receipt").showModal();
 }
@@ -1616,6 +1633,7 @@ function renderProbeProviders() {
 }
 
 function probeHosts() {
+  if (state.readOnly !== false) return [];
   return state.hosts.filter((host) => {
     const mihomo = inventory(host.id).mihomo;
     return mihomo?.installed === true && values(mihomo.providers).length > 0;
@@ -1624,6 +1642,7 @@ function probeHosts() {
 
 function openProbe(host = "", provider = "") {
   const choices = probeHosts().map((item) => [item.id, item.label || item.id]);
+  if (!choices.length) return;
   get("probe-form").reset();
   const select = get("probe-host");
   selectOptions(select, choices);

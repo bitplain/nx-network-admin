@@ -69,6 +69,18 @@ class InstallDetectionTest(unittest.TestCase):
     def test_fresh_requires_absence_of_artifacts_and_unit(self):
         self.assertEqual(self.detect()[0], "fresh")
 
+    def test_read_only_install_does_not_grant_host_writes_or_install_mihomo(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.installer["existing_wireguard"] = lambda: True
+            path, policy = self.installer["prepare_local_policy"](("fresh", None, None), root, root,
+                                                                  read_only=True)
+            self.assertEqual(json.loads(path.read_text()), policy)
+            self.assertEqual(policy["wg"], {"interfaces": ["wg0"]})
+            self.assertFalse(policy["writes_enabled"])
+            self.assertEqual(policy["write_scopes"], [])
+            self.assertFalse(policy["mihomo"]["allow_install"])
+
     def test_standby_bundle_contains_only_expected_public_release_files(self):
         with tempfile.TemporaryDirectory() as temp:
             package = Path(temp)

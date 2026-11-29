@@ -32,6 +32,7 @@
       </div>
       <div class="content">
         <p id="main-error" class="notice danger" role="alert" hidden></p>
+        <p id="read-only-mode" class="notice" role="status" hidden>Аддон работает в режиме чтения.</p>
         <section id="view-wireguard" aria-labelledby="title-wireguard">
           <header class="section-header">
             <div>
@@ -39,8 +40,8 @@
               <p>Интерфейсы и клиенты на VPN-узлах.</p>
             </div>
             <div class="actions">
-              <button class="button quiet" type="button" data-operation="wg.interface" disabled>Новый интерфейс</button>
-              <button class="button primary" type="button" data-operation="wg.peer" disabled><span aria-hidden="true">＋</span> Новый клиент</button>
+              <button class="button quiet" type="button" data-operation="wg.interface" disabled hidden>Новый интерфейс</button>
+              <button class="button primary" type="button" data-operation="wg.peer" disabled hidden><span aria-hidden="true">＋</span> Новый клиент</button>
             </div>
           </header>
           <div id="host-strip" class="host-strip" aria-label="Узлы сети"></div>
@@ -62,8 +63,8 @@
               <p>VPN-подписки, поставщики правил и проверка маршрута.</p>
             </div>
             <div class="actions">
-              <button class="button quiet" type="button" id="open-probe" disabled>Проверить домен</button>
-              <button class="button primary" type="button" data-operation="mihomo.install" disabled>Установить Mihomo</button>
+              <button class="button quiet" type="button" id="open-probe" disabled hidden>Проверить домен</button>
+              <button class="button primary" type="button" data-operation="mihomo.install" disabled hidden>Установить Mihomo</button>
             </div>
           </header>
           <div id="mihomo-hosts" class="mihomo-hosts"></div>

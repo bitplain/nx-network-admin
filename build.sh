@@ -13,6 +13,11 @@ else
     checksum() { shasum -a 256 "$@"; }
 fi
 
+case "$(tar --version)" in
+    *bsdtar*) set -- --uid 0 --gid 0 --uname root --gname root ;;
+    *) set -- --owner=0 --group=0 ;;
+esac
+
 release="$stage/release"
 mkdir "$release"
 cp install.sh nx-addon.json "$release/"
@@ -22,14 +27,16 @@ for arch in amd64 arm64; do
     mkdir -p "$package/host"
     CGO_ENABLED=0 GOOS=linux GOARCH="$arch" "${GO:-go}" build -trimpath -buildvcs=false -o "$package/nx-network-admin" .
     cp nx-addon.json nx-network-admin.service nx-network-observer.service observer.example.json \
-        install.sh install-host.sh install-observer.sh README.md LICENSE THIRD_PARTY_NOTICES.txt "$package/"
+        nx-network-admin-vip.service install.sh install-host.sh install-observer.sh install-vip.sh \
+        README.md LICENSE THIRD_PARTY_NOTICES.txt "$package/"
     cp host/*.py "$package/host/"
     (
         cd "$package"
         checksum nx-network-admin nx-addon.json nx-network-admin.service nx-network-observer.service observer.example.json \
-            install.sh install-host.sh install-observer.sh README.md LICENSE THIRD_PARTY_NOTICES.txt host/*.py >SHA256SUMS
+            nx-network-admin-vip.service install.sh install-host.sh install-observer.sh install-vip.sh \
+            README.md LICENSE THIRD_PARTY_NOTICES.txt host/*.py >SHA256SUMS
     )
-    COPYFILE_DISABLE=1 tar --format=ustar -czf "$release/$name.tar.gz" -C "$stage" "$name"
+    COPYFILE_DISABLE=1 tar --format=ustar "$@" -czf "$release/$name.tar.gz" -C "$stage" "$name"
 done
 (
     cd "$release"

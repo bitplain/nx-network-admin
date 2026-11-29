@@ -51,6 +51,7 @@ type settings struct {
 	Username     string        `json:"username"`
 	PasswordHash string        `json:"password_hash"`
 	StateDir     string        `json:"state_dir"`
+	ReadOnly     bool          `json:"read_only,omitempty"`
 	Hosts        []host        `json:"hosts"`
 	Cluster      clusterConfig `json:"cluster"`
 }

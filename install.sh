@@ -98,6 +98,9 @@ DIGEST = re.compile(r"[0-9A-Fa-f]{64}")
 ACCOUNT = "nx-network-admin"
 UNIT = ACCOUNT + ".service"
 UNIT_PATH = Path("/etc/systemd/system") / UNIT
+VIP_UNIT = ACCOUNT + "-vip.service"
+VIP_UNIT_PATH = UNIT_PATH.with_name(VIP_UNIT)
+VIP_CONFIG_DIR = Path("/etc/nx-network-vip")
 BINARY_PATH = Path("/usr/local/sbin") / ACCOUNT
 BUNDLE_DIR = Path("/opt") / ACCOUNT
 CLUSTER_BUNDLE = BUNDLE_DIR / "cluster-bundle.tar.gz"
@@ -141,6 +144,8 @@ OPTIONAL_LIMITS = {
     "host/subscriptions.py": 256 * 1024,
     "THIRD_PARTY_NOTICES.txt": 256 * 1024,
     "install-observer.sh": 128 * 1024,
+    "install-vip.sh": 128 * 1024,
+    VIP_UNIT: 16 * 1024,
     "nx-network-observer.service": 16 * 1024,
     "observer.example.json": 64 * 1024,
 }
@@ -163,7 +168,7 @@ def parse_arguments():
         argv = [os.fsdecode(value) for value in options.read().split(b"\0")[:-1]]
     parser = InstallArgumentParser(prog="install.sh", allow_abbrev=False)
     parser.add_argument("--method", choices=("script",), default="script")
-    parser.add_argument("--version", metavar="TAG", help="release tag, such as v0.1.3")
+    parser.add_argument("--version", metavar="TAG", help="release tag, such as v0.1.4")
     parser.add_argument("--binary-file", metavar="ARCHIVE", help="install a local release archive")
     parser.add_argument("--sha256", metavar="DIGEST", help="trusted SHA-256 of the release archive")
     parser.add_argument("--opt", action="append", default=[], metavar="KEY=VALUE", help="NX wizard option")
@@ -174,6 +179,7 @@ def parse_arguments():
     parser.add_argument("--certificate", type=Path)
     parser.add_argument("--key", type=Path)
     parser.add_argument("--controller-only", action="store_true")
+    parser.add_argument("--read-only", action="store_true", help="disable administrative changes in the controller")
     parser.add_argument("--skip-mihomo", action="store_true")
     parser.add_argument("--uninstall", action="store_true")
     parser.add_argument("--purge", action="store_true", help="also delete the controller's configuration and state")
@@ -181,7 +187,7 @@ def parse_arguments():
     if args.purge and not args.uninstall:
         raise InstallError("--purge requires --uninstall")
     if args.version is not None and not TAG.fullmatch(args.version):
-        raise InstallError("Use a release tag such as v0.1.3")
+        raise InstallError("Use a release tag such as v0.1.4")
     if args.sha256 is not None and not DIGEST.fullmatch(args.sha256):
         raise InstallError("Expected a 64-character SHA-256 digest")
     if args.binary_file and not args.sha256:
@@ -716,7 +722,7 @@ def existing_wireguard():
     return False
 
 
-def prepare_local_policy(preflight, package, stage):
+def prepare_local_policy(preflight, package, stage, *, read_only=False):
     mode, binary, policy = preflight
     if policy is not None:
         return None, policy
@@ -734,6 +740,10 @@ def prepare_local_policy(preflight, package, stage):
             raise InstallError("Could not verify the existing Mihomo configuration and authenticated loopback API") from error
         finally:
             sys.path.pop(0)
+    elif read_only:
+        policy = {"writes_enabled": False, "write_scopes": [],
+                  "wg": {"interfaces": ["wg0"] if existing_wireguard() else []},
+                  "mihomo": {"allow_install": False}}
     else:
         policy = {
             "writes_enabled": True, "wg": {"interfaces": []},
@@ -767,18 +777,25 @@ def remove_controller(purge):
         read_private(BINARY_PATH)
     if trusted_directory(BUNDLE_DIR, 0) and present(CLUSTER_BUNDLE):
         read_private(CLUSTER_BUNDLE)
+    vip_installed = present(VIP_UNIT_PATH)
+    if vip_installed and b"ExecStart=/usr/local/sbin/nx-network-admin vip-gateway " not in read_private(VIP_UNIT_PATH):
+        raise InstallError("The VIP systemd unit is not an NX Network Admin installation")
     removals = []
     if purge:
         try:
             uid = pwd.getpwnam(ACCOUNT).pw_uid
         except KeyError:
             uid = 0
-        for path, owner in ((CONFIG_DIR, 0), (STATE_DIR, uid)):
+        for path, owner in ((CONFIG_DIR, 0), (STATE_DIR, uid), (VIP_CONFIG_DIR, 0)):
             if trusted_directory(path, owner):
                 removals.append(path)
+    if vip_installed:
+        run("systemctl", "disable", "--now", VIP_UNIT)
+        VIP_UNIT_PATH.unlink()
     if installed:
         run("systemctl", "disable", "--now", UNIT)
         UNIT_PATH.unlink()
+    if installed or vip_installed:
         run("systemctl", "daemon-reload")
     BINARY_PATH.unlink(missing_ok=True)
     CLUSTER_BUNDLE.unlink(missing_ok=True)
@@ -795,7 +812,7 @@ def install_controller(args, stage, package, preflight):
     provision_mihomo = False
     helper_options = []
     if preflight is not None:
-        policy_file, policy = prepare_local_policy(preflight, package, stage)
+        policy_file, policy = prepare_local_policy(preflight, package, stage, read_only=args.read_only)
         if policy_file is not None:
             helper_options = ["--policy", policy_file]
         if (package / "host/cluster.py").is_file() and preflight[0] == "fresh" and policy.get("cluster", {}).get("allow_create") is True:
@@ -819,8 +836,13 @@ def install_controller(args, stage, package, preflight):
             if not any(kind == san and (dns_or_ip(value) == dns_or_ip(tls_name))
                        for kind, value in leaf.get("subjectAltName", ())):
                 raise InstallError("The NX origin must match the existing TLS certificate")
-        if new_claim and "admin_password" in args.opt:
+        password_changed = new_claim and "admin_password" in args.opt
+        read_only_changed = args.read_only and config.get("read_only") is not True
+        if password_changed:
             config["password_hash"] = password_hash(binary, args.opt["admin_password"])
+        if read_only_changed:
+            config["read_only"] = True
+        if password_changed or read_only_changed:
             updates[CONFIG] = (json.dumps(config, indent=2).encode() + b"\n", 0o640)
     else:
         listen, tls_name, san = binding(args)
@@ -831,6 +853,8 @@ def install_controller(args, stage, package, preflight):
             "username": "admin", "password_hash": password, "state_dir": str(STATE_DIR),
             "hosts": [{"id": "local", "label": "Local host", "kind": "linux", "transport": "local"}],
         }
+        if args.read_only:
+            config["read_only"] = True
         updates[CONFIG] = (json.dumps(config, indent=2).encode() + b"\n", 0o640)
         updates[CERTIFICATE] = (certificate, 0o640)
         updates[KEY] = (key, 0o640)

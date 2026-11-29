@@ -65,6 +65,10 @@ func (c *controller) admin(next http.HandlerFunc) http.HandlerFunc {
 			replyError(w, http.StatusUnauthorized, errors.New("Войдите в админку"))
 			return
 		}
+		if c.cfg.ReadOnly && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			replyError(w, http.StatusForbidden, errors.New("Аддон работает в режиме чтения"))
+			return
+		}
 		if r.Method == "POST" {
 			origin := r.Header.Get("Origin")
 			if r.Header.Get("X-NX-Network-Admin") != "1" || (origin != "" && origin != "https://"+r.Host) {
@@ -86,8 +90,20 @@ func uiAsset(w http.ResponseWriter, name, contentType string) {
 	_, _ = w.Write(data)
 }
 
+func (c *controller) inventoryContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if c.cfg.ReadOnly {
+		return context.WithTimeout(ctx, 8*time.Second)
+	}
+	return context.WithCancel(ctx)
+}
+
 func (c *controller) routes(mux *http.ServeMux) {
 	c.clusterRoutes(mux)
+	if c.cfg.ReadOnly {
+		mux.HandleFunc("GET /ha/health", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
 	mux.HandleFunc("GET /{$}", c.admin(func(w http.ResponseWriter, _ *http.Request) {
 		uiAsset(w, "index.html", "text/html; charset=utf-8")
 	}))
@@ -108,9 +124,9 @@ func (c *controller) routes(mux *http.ServeMux) {
 		registered := c.registeredHosts()
 		hosts := make([]publicHost, 0, len(registered))
 		for _, h := range registered {
-			hosts = append(hosts, publicHost{h.ID, h.Label, h.Kind, h.Transport == "local", c.standbyReadOnly(h.ID)})
+			hosts = append(hosts, publicHost{h.ID, h.Label, h.Kind, h.Transport == "local", c.cfg.ReadOnly || c.standbyReadOnly(h.ID)})
 		}
-		response := map[string]any{"hosts": hosts}
+		response := map[string]any{"hosts": hosts, "read_only": c.cfg.ReadOnly}
 		if pair := c.clusterConfig(); len(pair.Hosts) > 0 {
 			response["cluster"] = pair
 		}
@@ -128,9 +144,11 @@ func (c *controller) routes(mux *http.ServeMux) {
 			queries = append(queries, struct{ name, op string }{"wireguard", "wg.inventory"},
 				struct{ name, op string }{"mihomo", "mihomo.inventory"})
 		}
+		ctx, cancel := c.inventoryContext(r.Context())
+		defer cancel()
 		for _, query := range queries {
 			var data json.RawMessage
-			if err := c.rpc(r.Context(), h, query.op, nil, &data); err != nil {
+			if err := c.rpc(ctx, h, query.op, nil, &data); err != nil {
 				result[query.name+"_error"] = err.Error()
 			} else {
 				result[query.name] = data
@@ -139,7 +157,13 @@ func (c *controller) routes(mux *http.ServeMux) {
 		replyJSON(w, http.StatusOK, result)
 	}))
 	mux.HandleFunc("GET /api/jobs", c.admin(func(w http.ResponseWriter, _ *http.Request) {
-		replyJSON(w, http.StatusOK, map[string]any{"jobs": c.journal.views()})
+		jobs := c.journal.views()
+		if c.cfg.ReadOnly {
+			for i := range jobs {
+				jobs[i].Rollbackable = false
+			}
+		}
+		replyJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
 	}))
 	mux.HandleFunc("POST /api/plans", c.admin(func(w http.ResponseWriter, r *http.Request) {
 		var req proposal
@@ -295,7 +319,20 @@ func hashPassword() error {
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "version" {
-		fmt.Println("0.1.3")
+		fmt.Println("0.1.4")
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "vip-gateway" {
+		flags := flag.NewFlagSet("vip-gateway", flag.ExitOnError)
+		filename := flags.String("config", "/etc/nx-network-vip/gateway.json", "private VIP gateway config")
+		check := flags.Bool("check", false, "validate configuration and certificates without starting")
+		_ = flags.Parse(os.Args[2:])
+		if flags.NArg() != 0 {
+			log.Fatal("Unexpected VIP gateway arguments")
+		}
+		if err := runVIPGateway(*filename, *check); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "observe" {
