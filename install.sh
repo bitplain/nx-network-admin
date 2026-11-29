@@ -119,6 +119,7 @@ HOST_MODULE_DIR = Path("/usr/local/lib/nx-network-agent")
 MIHOMO_OWNER = Path("/var/lib/nx-network-agent/mihomo/installation.json")
 BOOTSTRAP_STATE = MIHOMO_OWNER.parent.parent / "bootstrap-gateway.json"
 HA_RECEIPT = BOOTSTRAP_STATE.with_name("cluster-ha.json")
+ADOPT_FAKEIP_DROPIN = Path("/etc/systemd/system/mihomo.service.d/95-nx-network-admin-fakeip.conf")
 VIP_CONFIG = VIP_CONFIG_DIR / "gateway.json"
 MIHOMO_CONFIG = Path("/etc/mihomo/config.yaml")
 MIHOMO_SECRET = MIHOMO_CONFIG.with_name("controller-secret")
@@ -152,6 +153,7 @@ OPTIONAL_LIMITS = {
     "host/cluster_mihomo.py": 256 * 1024,
     "host/cluster_ha.py": 256 * 1024,
     "host/cluster_update.py": 256 * 1024,
+    "host/cluster_jobs.py": 32 * 1024,
     "host/subscriptions.py": 256 * 1024,
     "THIRD_PARTY_NOTICES.txt": 256 * 1024,
     "install-observer.sh": 128 * 1024,
@@ -197,9 +199,12 @@ def parse_arguments():
     parser.add_argument("--deployment", choices=("auto", "router", "public"), default="auto")
     parser.add_argument("--wg-endpoint", metavar="HOST[:UDP_PORT]")
     parser.add_argument("--skip-mihomo", action="store_true")
+    parser.add_argument("--allow-cluster-adoption", action="store_true", help="authorize the existing-cluster wizard")
     parser.add_argument("--uninstall", action="store_true")
     parser.add_argument("--purge", action="store_true", help="also delete the controller's configuration and state")
     args = parser.parse_args(argv)
+    if args.allow_cluster_adoption and (args.controller_only or args.read_only or args.uninstall):
+        raise InstallError("Cluster adoption needs the full local controller install")
     if args.purge and not args.uninstall:
         raise InstallError("--purge requires --uninstall")
     if args.version is not None and not TAG.fullmatch(args.version):
@@ -607,7 +612,7 @@ def live_mihomo_processes():
     Path("/proc/self/comm").read_bytes()
     for comm in Path("/proc").glob("[0-9]*/comm"):
         try:
-            if comm.read_bytes().strip() != b"mihomo":
+            if comm.read_bytes().strip() not in (b"mihomo", b"mihomo-ha"):
                 continue
             process = comm.parent
             binary = (process / "exe").readlink()
@@ -727,13 +732,26 @@ def detect_mihomo():
         if main_pid <= 1 or set(processes) != {main_pid}:
             return ambiguous
         binary, argv = processes[main_pid]
+        if binary == HA_CORE_PATH:
+            # Updating a migrated controller must neither restage nor restart its
+            # active Mihomo core. Accept only the binary bound to a root receipt.
+            receipt = json.loads(inspect_file(HA_RECEIPT, 32768, private=True, contents=True))
+            if receipt.get("adopt") is not True or str(ADOPT_FAKEIP_DROPIN) not in service.get("DropInPaths", "").split():
+                return ambiguous
+            expected = receipt.get("fakeip_kernel")
+            if not isinstance(expected, str) or not DIGEST.fullmatch(expected):
+                return ambiguous
+            if inspect_file(HA_CORE_PATH, 96 * 1024 * 1024, executable=True, digest=True) != expected:
+                return ambiguous
+            host_policy = json.loads(inspect_file(HOST_POLICY, 65536, private=True, contents=True))
+            binary = Path(host_policy["mihomo"].get("binary", str(MIHOMO_BINARIES[0])))
         if binary not in MIHOMO_BINARIES or not uses_expected_config(argv):
             return ambiguous
         inspect_file(binary, 96 * 1024 * 1024, executable=True)
         inspect_file(MIHOMO_CONFIG, 4 * 1024 * 1024)
         inspect_file(MIHOMO_SECRET, 4096, private=True)
         return "existing", binary
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (KeyError, TypeError, OSError, ValueError, subprocess.SubprocessError):
         return ambiguous
 
 
@@ -925,8 +943,17 @@ def install_controller(args, stage, package, preflight):
     provision_mihomo = False
     resume_bootstrap = False
     helper_options = []
+    adopted_policy = None
     if preflight is not None:
         policy_file, policy = prepare_local_policy(preflight, package, stage, read_only=args.read_only)
+        if args.allow_cluster_adoption:
+            if preflight[0] != "existing":
+                raise InstallError("Cluster adoption permission requires an independently managed local Mihomo")
+            policy = {**policy, "cluster": {**policy.get("cluster", {}), "allow_adopt": True}}
+            if policy_file is None:
+                adopted_policy = (json.dumps(policy, indent=2).encode() + b"\n", 0o600)
+            else:
+                Path(policy_file).write_text(json.dumps(policy, indent=2) + "\n")
         if policy_file is not None:
             helper_options = ["--policy", policy_file]
         if (package / "host/cluster.py").is_file() and preflight[0] == "fresh" and policy.get("cluster", {}).get("allow_create") is True:
@@ -941,6 +968,8 @@ def install_controller(args, stage, package, preflight):
     env, new_claim = environment(args)
     have_config = CONFIG.exists()
     updates = {}
+    if adopted_policy is not None:
+        updates[HOST_POLICY] = adopted_policy
     tls_name = args.tls_name
     if args.controller_only and not have_config:
         raise InstallError("Prepare the private configuration before a controller-only install")
@@ -1010,7 +1039,7 @@ def install_controller(args, stage, package, preflight):
     run("install", "-d", "-o", ACCOUNT, "-g", ACCOUNT, "-m", "0700", STATE_DIR)
     run("install", "-d", "-o", "root", "-g", ACCOUNT, "-m", "0750", CONFIG_DIR)
     updates[BINARY_PATH] = (binary.read_bytes(), 0o755)
-    if (package / "mihomo-ha").is_file():
+    if (package / "mihomo-ha").is_file() and not present(ADOPT_FAKEIP_DROPIN):
         if not (package / "SHA256SUMS.sig").is_file():
             raise InstallError("The bundled Mihomo build must be signed")
         updates[HA_CORE_PATH] = ((package / "mihomo-ha").read_bytes(), 0o755)

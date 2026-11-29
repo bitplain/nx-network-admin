@@ -55,6 +55,8 @@ SUBSCRIPTION_TIMEOUT = 15
 SUBSCRIPTION_PORTS = {443, 8443}
 SUBSCRIPTION_CREDENTIALS = Path("/run/credentials/mihomo.service")
 SUBSCRIPTION_EXCLUSIONS = "direct|reject|reject-drop|pass|pass-rule|rematch|compatible|dns"
+ADOPTED_SUBSCRIPTION_DIRECTORY = "nx-network-admin-subscriptions"
+SUBSCRIPTION_PROVIDER_PREFIX = "nx-sub-"
 SUBSCRIPTION_TYPES = {
     "Shadowsocks", "ShadowsocksR", "Snell", "Socks5", "Http", "Vmess", "Vless", "Trojan",
     "Hysteria", "Hysteria2", "WireGuard", "Tuic", "Ssh", "AnyTLS", "Mieru", "TrustTunnel", "Masque",
@@ -95,6 +97,12 @@ OPERATIONS = {
     "mihomo.rollback": ("token",),
     "mihomo.probe": ("provider", "domain"),
 }
+
+
+class MihomoRecoveryError(RuntimeError):
+    def __init__(self, message, token):
+        super().__init__(message)
+        self.recovery_token = token
 
 
 def _require(condition, message):
@@ -275,22 +283,26 @@ class _UnixConnection(http.client.HTTPConnection):
         self.sock.connect(str(path))
 
 
-def _controller_request(controller, method, path):
+def _controller_request(controller, method, path, body=None):
     if "socket" in controller:
         connection = _UnixConnection(controller["socket"])
     else:
         host, port = controller["address"].rsplit(":", 1)
         connection = http.client.HTTPConnection(host.strip("[]"), int(port), timeout=5)
+    if path == "/configs?force=false":
+        connection.timeout = 22
     headers = {}
     if "secret_file" in controller:
         secret = _read(controller["secret_file"], limit=4096, private=True)[0].strip()
         _require(secret and all(33 <= value < 127 for value in secret), "Invalid Mihomo controller secret")
         headers["Authorization"] = "Bearer " + secret.decode("ascii")
     try:
-        connection.request(method, path, headers=headers)
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
         if method == "PUT":
-            _require(response.status == 204, "Mihomo provider refresh failed")
+            _require(response.status == 204, "Mihomo controller update failed")
             return None
         _require(response.status == 200, "Mihomo controller request failed")
         body = response.read(FILE_LIMIT + 1)
@@ -509,7 +521,15 @@ class _Host:
     def __init__(self, policy):
         self.policy = _object(policy)
         self.managed = _owned_manifest() is not None
-        self.subscription_state = _subscription_state() if self.managed else _empty_subscriptions()
+        self.subscription_groups = ()
+        if not self.managed and "subscription_groups" in self.policy:
+            groups = self.policy["subscription_groups"]
+            _require(isinstance(groups, list) and 0 < len(groups) <= 16 and all(
+                isinstance(name, str) and GROUP_PATTERN.fullmatch(name) and name == name.strip()
+                for name in groups
+            ) and len(set(groups)) == len(groups), "Invalid Mihomo subscription group policy")
+            self.subscription_groups = tuple(sorted(groups))
+        self.subscription_state = _subscription_state() if self.managed or self.subscription_groups else _empty_subscriptions()
         if self.managed:
             self.binary, self.config, self.home = MANAGED_BINARY, MANAGED_CONFIG, MANAGED_HOME
             self.providers = {
@@ -545,6 +565,11 @@ class _Host:
     def require_controller(self):
         _require(self.controller is not None, "Mihomo controller has not been configured")
 
+    def supports_subscriptions(self):
+        if self.managed:
+            return self.policy.get("allow_install") is True
+        return bool(self.subscription_groups and self.controller)
+
 
 def _inventory(host):
     exists = host.binary.exists()
@@ -564,12 +589,14 @@ def _inventory(host):
         })
     subscriptions = []
     if host.subscription_state["subscriptions"]:
-        exits = _subscription_exits(host.subscription_state, strict=False)
+        exits = (_adopted_subscription_exits(host, host.subscription_state, strict=False)
+                 if host.subscription_groups else _subscription_exits(host.subscription_state, strict=False))
         for name in sorted(host.subscription_state["subscriptions"]):
             labels = exits.get(name, [])
             subscriptions.append({"name": name, "exits": labels[:30], "exit_count": len(labels)})
     return {"version": _version(binary) if exists else "", "installed": exists, "providers": providers,
-            "subscriptions_managed": host.managed and host.policy.get("allow_install") is True,
+            "subscriptions_managed": host.supports_subscriptions(),
+            "subscription_groups": list(host.subscription_groups),
             "subscriptions": subscriptions, "route": host.subscription_state["route"]}
 
 
@@ -645,7 +672,7 @@ def _finish_transaction(transaction, status):
         (STATE_DIR / "pending").unlink(missing_ok=True)
         _sync_dir(STATE_DIR)
     except OSError as error:
-        raise RuntimeError("Mihomo transaction outcome needs recovery") from error
+        raise MihomoRecoveryError("Mihomo transaction outcome needs recovery", transaction["token"]) from error
 
 
 def _read_transaction(token):
@@ -721,7 +748,8 @@ def _apply_rules(host, args):
             _restore_rules(host, transaction)
             _finish_transaction(transaction, "rolled_back")
         except (ValueError, OSError) as rollback_error:
-            raise RuntimeError("Mihomo rules apply failed; automatic rollback needs recovery") from rollback_error
+            raise MihomoRecoveryError("Mihomo rules apply failed; automatic rollback needs recovery",
+                                      transaction["token"]) from rollback_error
         raise ValueError("Mihomo rules apply failed; previous provider restored") from error
     _finish_transaction(transaction, "applied")
     return {"token": transaction["token"], "revision": _digest(candidate), "changed": True}
@@ -998,16 +1026,262 @@ def _subscription_key(*, create=False):
     return key
 
 
+def _adopted_provider(name, entry):
+    return {
+        "type": "file",
+        "path": f"./{ADOPTED_SUBSCRIPTION_DIRECTORY}/{entry['digest']}.data",
+        "exclude-type": SUBSCRIPTION_EXCLUSIONS,
+        "override": {"additional-prefix": f"[NX {name}] "},
+    }
+
+
+def _adopted_live_config(host):
+    host.require_controller()
+    pid = _systemctl("show", "--property=MainPID", "--value", "mihomo.service").stdout.strip()
+    _require(pid.isdigit() and int(pid) > 1, "Mihomo service is not running")
+    process = Path("/proc") / pid.decode("ascii")
+    _require(process.stat().st_uid == 0, "Existing Mihomo subscription management requires a root service")
+    args = process.joinpath("cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    paths = {}
+    for flag in (b"-d", b"-f"):
+        if flag in args:
+            index = args.index(flag) + 1
+            _require(index < len(args) and args.count(flag) == 1, "Invalid running Mihomo configuration arguments")
+            paths[flag] = Path(os.fsdecode(args[index]))
+    _require(paths.get(b"-d") == host.home and paths.get(b"-f", host.home / "config.yaml") == host.config,
+             "Running Mihomo config does not match the approved subscription policy")
+
+
+def _adopted_layout(host, raw, before, after):
+    document = _yaml_object(raw)
+    providers = document.get("proxy-providers", {})
+    _require(isinstance(providers, dict) and all(isinstance(key, str) for key in providers),
+             "Invalid existing Mihomo proxy providers")
+    owned = {SUBSCRIPTION_PROVIDER_PREFIX + name: _adopted_provider(name, entry)
+             for name, entry in before["subscriptions"].items()}
+    _require({name: value for name, value in providers.items() if name.startswith(SUBSCRIPTION_PROVIDER_PREFIX)} == owned,
+             "Mihomo subscription providers collide or have changed")
+    updated = {name: value for name, value in providers.items() if name not in owned}
+    updated.update({SUBSCRIPTION_PROVIDER_PREFIX + name: _adopted_provider(name, entry)
+                    for name, entry in sorted(after["subscriptions"].items())})
+    desired = sorted(name for name in updated if name.startswith(SUBSCRIPTION_PROVIDER_PREFIX)) if after["route"] == "vpn" else []
+    previous = sorted(owned) if before["route"] == "vpn" else []
+    groups = document.get("proxy-groups")
+    _require(isinstance(groups, list), "Existing Mihomo has no approved selector groups")
+    changes = {}
+    seen = set()
+    for group in groups:
+        item = _object(group)
+        name = item.get("name")
+        _require(isinstance(name, str) and name not in seen, "Invalid or duplicate Mihomo group")
+        seen.add(name)
+        _require(not item.get("include-all") and not item.get("include-all-providers"),
+                 "Automatic Mihomo provider inclusion is incompatible with scoped subscriptions")
+        current = item.get("use", [])
+        _require(isinstance(current, list) and all(isinstance(value, str) for value in current),
+                 "Invalid Mihomo provider references")
+        attached = sorted(value for value in current if value.startswith(SUBSCRIPTION_PROVIDER_PREFIX))
+        approved = name in host.subscription_groups
+        _require(attached == (previous if approved else []), "Mihomo subscription group membership has changed")
+        if approved:
+            _require(item.get("type") == "select", "Only approved existing Mihomo selectors support subscriptions")
+            if attached != desired:
+                changes[name] = [value for value in current if not value.startswith(SUBSCRIPTION_PROVIDER_PREFIX)] + desired
+    _require(set(host.subscription_groups) <= seen, "A Mihomo subscription selector does not exist")
+    return document, providers, updated, changes
+
+
+def _yaml_entry(node, key):
+    matches = [value for name, value in node.value if isinstance(name, yaml.ScalarNode) and name.value == key]
+    _require(len(matches) <= 1, "Duplicate Mihomo configuration key")
+    return matches[0] if matches else None
+
+
+def _adopted_candidate(host, raw, before, after):
+    document, providers, updated, changes = _adopted_layout(host, raw, before, after)
+    if providers == updated and not changes:
+        return raw
+    # Keep untouched YAML bytes and ordering. This also preserves operator comments outside edited fields.
+    source = raw.decode("utf-8")
+    _require(not any(isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None)
+                     for event in yaml.parse(source)), "Mihomo subscription edits require configuration without YAML aliases")
+    root = yaml.compose(source, Loader=yaml.SafeLoader)
+    _require(isinstance(root, yaml.MappingNode), "Invalid Mihomo configuration for subscription editing")
+    if providers != updated:
+        document["proxy-providers"] = updated
+    for group in document["proxy-groups"]:
+        if group["name"] in changes:
+            group["use"] = changes[group["name"]]
+    if root.flow_style:
+        return (json.dumps(document, ensure_ascii=False) + "\n").encode()
+
+    edits = []
+
+    def end_index(node):
+        if isinstance(node, yaml.MappingNode) and not node.flow_style and node.value:
+            return end_index(node.value[-1][1])
+        if isinstance(node, yaml.SequenceNode) and not node.flow_style and node.value:
+            return end_index(node.value[-1])
+        return node.end_mark.index
+
+    def replace(target, value):
+        edits.append((target.start_mark.index, end_index(target), json.dumps(value, ensure_ascii=False)))
+
+    def insert(mapping, key, value):
+        _require(not mapping.flow_style and mapping.value, "Invalid Mihomo mapping for subscription editing")
+        mark = mapping.value[0][0].start_mark
+        edits.append((mark.index, mark.index, f"{key}: {json.dumps(value, ensure_ascii=False)}\n" + " " * mark.column))
+
+    if providers != updated:
+        field = _yaml_entry(root, "proxy-providers")
+        if field is None:
+            insert(root, "proxy-providers", updated)
+        else:
+            replace(field, updated)
+    groups = _yaml_entry(root, "proxy-groups")
+    _require(isinstance(groups, yaml.SequenceNode) and len(groups.value) == len(document["proxy-groups"]),
+             "Invalid Mihomo group structure")
+    for node, group in zip(groups.value, document["proxy-groups"]):
+        if group["name"] not in changes:
+            continue
+        _require(isinstance(node, yaml.MappingNode), "Invalid Mihomo selector structure")
+        if node.flow_style:
+            replace(node, group)
+        else:
+            entry = _yaml_entry(node, "use")
+            if entry is None:
+                insert(node, "use", group["use"])
+            else:
+                replace(entry, group["use"])
+    for start, end, value in sorted(edits, reverse=True):
+        if end > start and source[end - 1] == "\n":
+            value += "\n"
+        source = source[:start] + value + source[end:]
+    candidate = source.encode()
+    _require(_yaml_object(candidate) == document, "Mihomo subscription edit changed an unrelated setting")
+    return candidate
+
+
+def _adopted_selections(host):
+    proxies = _object(_controller_request(host.controller, "GET", "/proxies").get("proxies"))
+    return {name: proxy["now"] for name, proxy in proxies.items()
+            if isinstance(proxy, dict) and proxy.get("type") == "Selector"
+            and isinstance(proxy.get("now"), str) and proxy["now"]}
+
+
+def _adopted_selector(host, group):
+    _require(isinstance(group, str) and group in host.subscription_groups, "Mihomo selector is not approved")
+    path = "/proxies/" + urllib.parse.quote(group, safe="")
+    selector = _controller_request(host.controller, "GET", path)
+    _require(selector.get("type") == "Selector" and isinstance(selector.get("all"), list)
+             and isinstance(selector.get("now"), str) and selector["now"] in selector["all"],
+             "Mihomo selector does not have an active exit")
+    return path, selector
+
+
+def _change_adopted_selector(host, group, selection):
+    path, selector = _adopted_selector(host, group)
+    _require(selection in selector["all"], "Requested Mihomo exit is not in the selector")
+    if selector["now"] != selection:
+        _controller_request(host.controller, "PUT", path, _json_bytes({"name": selection}))
+        _require(_adopted_selector(host, group)[1]["now"] == selection, "Mihomo did not confirm selected exit")
+
+
+def _adopted_selection(host, state, args):
+    name, group, index = args.get("name"), args.get("group"), args.get("exit")
+    _require(isinstance(name, str) and name in state["subscriptions"] and state["route"] == "vpn",
+             "Put the subscription exits in the approved Mihomo groups first")
+    _require(type(index) is int and 1 <= index <= 30, "Invalid Mihomo subscription exit")
+    _, selector = _adopted_selector(host, group)
+    providers = _object(_controller_request(host.controller, "GET", "/providers/proxies").get("providers"))
+    provider = _object(providers.get(SUBSCRIPTION_PROVIDER_PREFIX + name))
+    rows = provider.get("proxies")
+    _require(provider.get("vehicleType") == "File" and isinstance(rows, list) and index <= len(rows),
+             "Mihomo subscription exit is unavailable")
+    row = _object(rows[index - 1])
+    selected, protocol = row.get("name"), row.get("type")
+    _require(isinstance(selected, str) and selected.startswith(f"[NX {name}] ") and len(selected) <= 1024
+             and isinstance(protocol, str) and protocol in SUBSCRIPTION_TYPES
+             and selected in selector["all"], "Mihomo subscription exit is not in the approved selector")
+    return {"group": group, "before": selector["now"], "after": selected}, f"{protocol} {index}"
+
+
+def _adopted_sources(host, state):
+    folder = _path(host.home / ADOPTED_SUBSCRIPTION_DIRECTORY)
+    if state["subscriptions"]:
+        folder.mkdir(mode=0o700, exist_ok=True)
+        metadata = folder.stat()
+        _require(metadata.st_uid == os.geteuid() and stat.S_IMODE(metadata.st_mode) == 0o700,
+                 "Unsafe Mihomo subscription provider directory")
+    for entry in state["subscriptions"].values():
+        data = _read_subscription_payload(entry)
+        path = folder / f"{entry['digest']}.data"
+        if path.exists() or path.is_symlink():
+            _require(_read(path, private=True)[0] == data, "Mihomo subscription file has changed")
+        else:
+            _write(path, data)
+
+
+def _adopted_subscription_exits(host, state, *, strict):
+    return _subscription_exits(state, strict=strict, controller=host.controller)
+
+
+def _subscription_replica_fingerprint(host, state):
+    return _digest(_json_bytes({"groups": host.subscription_groups, "state": state}))
+
+
+def _adopted_reload(host, expected, selections):
+    _adopted_live_config(host)
+    _controller_request(host.controller, "PUT", "/configs?force=false", b"{}")
+    current = _object(_controller_request(host.controller, "GET", "/proxies").get("proxies"))
+    for name, selection in selections.items():
+        group = _object(current.get(name))
+        if group.get("now") != selection:
+            _require(isinstance(group.get("all"), list) and selection in group["all"],
+                     "Subscription change would remove a selected Mihomo exit")
+            path = "/proxies/" + urllib.parse.quote(name, safe="")
+            _controller_request(host.controller, "PUT", path, _json_bytes({"name": selection}))
+    loaded_selections = _adopted_selections(host)
+    _require(all(loaded_selections.get(name) == selection for name, selection in selections.items()),
+             "Mihomo selector choices did not survive subscription reload")
+    if expected["subscriptions"]:
+        _adopted_subscription_exits(host, expected, strict=True)
+    providers = _object(_controller_request(host.controller, "GET", "/providers/proxies").get("providers"))
+    _require({name for name in providers if name.startswith(SUBSCRIPTION_PROVIDER_PREFIX)}
+             == {SUBSCRIPTION_PROVIDER_PREFIX + name for name in expected["subscriptions"]},
+             "Mihomo did not load the expected subscriptions")
+
+
 def _plan_subscription(host, args):
-    _require(host.managed and host.policy.get("allow_install") is True,
-             "Mihomo subscriptions require an addon-managed installation")
-    _validate_managed_installation(_owned_manifest())
+    _require(host.supports_subscriptions(), "Mihomo subscriptions are not enabled in host policy")
     state = host.subscription_state
-    _check_subscription_files(state)
+    installation = None
+    if host.managed:
+        installation = _owned_manifest()
+        _validate_managed_installation(installation)
+        _check_subscription_files(state)
+    else:
+        _adopted_live_config(host)
+        base_config = _read(host.config)[0]
+        _adopted_layout(host, base_config, state, state)
+        installation = {"groups": host.subscription_groups, "config": _digest(base_config),
+                        "selections": _adopted_selections(host)}
     entries = state["subscriptions"]
     action, name = args["action"], args.get("name", "")
-    _require(isinstance(action, str) and action in {"upsert", "delete", "route", "refresh"},
+    _require(isinstance(action, str) and action in {"upsert", "delete", "route", "refresh", "select"},
              "Invalid Mihomo subscription action")
+    if action == "select":
+        _require(bool(host.subscription_groups) and set(args) - {"revision"} == {"action", "name", "group", "exit"},
+                 "Mihomo exit selection requires an approved existing selector")
+        selector, label = _adopted_selection(host, state, args)
+        summary = {"name": name, "action": action, "route": state["route"], "subscription_count": len(entries),
+                   "group": selector["group"], "exit_label": label}
+        body = _json_bytes({"state": state, "target": _target_revision(host), "installation": installation,
+                            "selector": selector, "exit": args["exit"]})
+        revision = hmac.digest(_subscription_key(create=True), body, "sha256").hex()
+        return {"revision": revision, "summary": summary,
+                "state_fingerprint": _digest(_json_bytes([_subscription_replica_fingerprint(host, state),
+                                                         selector["group"], selector["after"]]))}
     required = {"action"} | ({"route"} if action == "route" else {"name"})
     if action == "upsert":
         required.add("url")
@@ -1028,9 +1302,9 @@ def _plan_subscription(host, args):
     summary = {"name": name, "action": action, "route": route,
                "group": _subscription_group({"route": route}), "subscription_count": count}
     body = _json_bytes({"state": state, "summary": summary, "url": args.get("url"),
-                        "target": _target_revision(host), "installation": _owned_manifest()})
+                        "target": _target_revision(host), "installation": installation})
     revision = hmac.digest(_subscription_key(create=True), body, "sha256").hex()
-    return {"revision": revision, "summary": summary}
+    return {"revision": revision, "summary": summary, "state_fingerprint": _subscription_replica_fingerprint(host, state)}
 
 
 def _store_subscription_payload(body):
@@ -1065,9 +1339,9 @@ def _validate_subscription_candidate(state, *, gateway_enabled=None, gateway_dns
         _require(result.returncode == 0, "Mihomo subscription configuration validation failed")
 
 
-def _subscription_exits(state, *, strict):
+def _subscription_exits(state, *, strict, controller=None):
     try:
-        raw = _controller_request(_managed_controller(), "GET", "/providers/proxies")
+        raw = _controller_request(controller or _managed_controller(), "GET", "/providers/proxies")
         providers = _object(raw.get("providers"))
         exits = {}
         for name in state["subscriptions"]:
@@ -1124,31 +1398,125 @@ def _activate_subscriptions(state):
     _reload_subscriptions(state)
 
 
+def _adopted_config_snapshot(digest):
+    _require(isinstance(digest, str) and DIGEST_PATTERN.fullmatch(digest), "Invalid Mihomo configuration snapshot")
+    return STATE_DIR / f"subscription-config-{digest}.data"
+
+
+def _adopted_save_config(raw):
+    digest = _digest(raw)
+    path = _adopted_config_snapshot(digest)
+    if path.exists() or path.is_symlink():
+        _require(_read(path, private=True)[0] == raw, "Mihomo configuration snapshot has changed")
+    else:
+        _write(path, raw)
+    return digest
+
+
+def _adopted_activate(host, transaction, state, version, *, selections):
+    config = transaction["configuration"]
+    raw = _read(_adopted_config_snapshot(config[version]), private=True)[0]
+    _require(_digest(raw) == config[version], "Invalid Mihomo configuration backup")
+    _adopted_layout(host, raw, state, state)
+    _adopted_sources(host, state)
+    _write(host.config, raw, config["mode"], (config["uid"], config["gid"]))
+    _set_subscription_file(STATE_DIR / "subscriptions.json",
+                           _json_bytes(state) if state["subscriptions"] else None, mode=0o600)
+    _adopted_reload(host, state, selections)
+
+
 def _check_subscription_rollback(host, transaction, *, allow_restored):
-    _require(host.managed and _subscription_target(host) == transaction["target"],
+    _require((host.managed or host.supports_subscriptions()) and _subscription_target(host) == transaction["target"],
              "Mihomo subscription rollback refused after target drift")
-    _validate_managed_installation(_owned_manifest())
     before, after = transaction["before"], transaction["after"]
     accepted = (before, after) if allow_restored else (after,)
     _require(host.subscription_state in accepted, "Mihomo subscription rollback refused after state drift")
-    _check_subscription_files(after, alternative=before if allow_restored else None)
+    if host.managed:
+        _validate_managed_installation(_owned_manifest())
+        _check_subscription_files(after, alternative=before if allow_restored else None)
+    else:
+        _adopted_live_config(host)
+        if "selector" in transaction:
+            _require(_digest(_read(host.config)[0]) == transaction["config"], "Mihomo selector configuration has changed")
+            selected = transaction["selector"]
+            _, current = _adopted_selector(host, selected["group"])
+            options = {selected["after"]}
+            if allow_restored:
+                options.add(selected["before"])
+            _require(current["now"] in options and selected["before"] in current["all"],
+                     "Mihomo selector rollback refused after a selector change")
+            return
+        config = transaction["configuration"]
+        accepted_configs = {config["after"]}
+        if allow_restored:
+            accepted_configs.add(config["before"])
+        current, info = _read(host.config)
+        _require(_digest(current) in accepted_configs and config["mode"] == stat.S_IMODE(info.st_mode)
+                 and (info.st_uid, info.st_gid) == (config["uid"], config["gid"]),
+                 "Mihomo subscription rollback refused after configuration drift")
+        if not allow_restored:
+            _require(_adopted_selections(host) == transaction["selections"],
+                     "Mihomo subscription rollback refused after a selector change")
 
 
 def _restore_subscriptions(host, transaction):
     _check_subscription_rollback(host, transaction, allow_restored=True)
     for entry in transaction["before"]["subscriptions"].values():
         _read_subscription_payload(entry)
-    _activate_subscriptions(transaction["before"])
+    if host.managed:
+        _activate_subscriptions(transaction["before"])
+    elif "selector" in transaction:
+        selected = transaction["selector"]
+        _change_adopted_selector(host, selected["group"], selected["before"])
+    else:
+        _adopted_activate(host, transaction, transaction["before"], "before", selections=transaction["selections"])
 
 
 def _subscription_target(host):
-    return hmac.digest(_subscription_key(), _target_revision(host).encode("ascii"), "sha256").hex()
+    revision = _target_revision(host).encode("ascii")
+    if host.subscription_groups:
+        revision += _json_bytes(host.subscription_groups)
+    return hmac.digest(_subscription_key(), revision, "sha256").hex()
+
+
+def _commit_subscription(host, transaction, activate, revision, fingerprint):
+    _store_transaction(transaction, begin=True)
+    try:
+        activate()
+    except (ValueError, OSError) as error:
+        try:
+            _restore_subscriptions(_Host(host.policy), transaction)
+            _finish_transaction(transaction, "rolled_back")
+        except (ValueError, OSError) as rollback_error:
+            raise MihomoRecoveryError("Mihomo subscription apply failed; automatic rollback needs recovery",
+                                      transaction["token"]) from rollback_error
+        raise ValueError("Mihomo subscription apply failed; previous profile restored") from error
+    _finish_transaction(transaction, "applied")
+    return {"token": transaction["token"], "revision": revision, "changed": True, "state_fingerprint": fingerprint}
+
+
+def _apply_subscription_selection(host, args, preview):
+    state = host.subscription_state
+    selector, _ = _adopted_selection(host, state, args)
+    fingerprint = preview["state_fingerprint"]
+    config = _digest(_read(host.config)[0])
+    _require(_plan_subscription(_Host(host.policy), args)["revision"] == preview["revision"],
+             "Mihomo subscription preview is stale")
+    if selector["before"] == selector["after"]:
+        return {"token": "", "revision": preview["revision"], "changed": False, "state_fingerprint": fingerprint}
+    transaction = {"kind": "subscription", "status": "pending", "token": secrets.token_hex(16),
+                   "target": _subscription_target(host), "before": state, "after": state,
+                   "selector": selector, "config": config}
+    return _commit_subscription(host, transaction, lambda: _change_adopted_selector(
+        host, selector["group"], selector["after"]), preview["revision"], fingerprint)
 
 
 def _apply_subscription(host, args):
     preview = _plan_subscription(host, args)
     _require(isinstance(args["revision"], str) and DIGEST_PATTERN.fullmatch(args["revision"])
              and hmac.compare_digest(args["revision"], preview["revision"]), "Mihomo subscription preview is stale")
+    if args["action"] == "select":
+        return _apply_subscription_selection(host, args, preview)
     before = host.subscription_state
     for entry in before["subscriptions"].values():
         _read_subscription_payload(entry)
@@ -1162,26 +1530,38 @@ def _apply_subscription(host, args):
         del entries[name]
     after = {"route": route, "subscriptions": entries}
     if before == after:
-        return {"token": "", "revision": preview["revision"], "changed": False}
-    _validate_subscription_candidate(after)
+        return {"token": "", "revision": preview["revision"], "changed": False,
+                "state_fingerprint": _subscription_replica_fingerprint(host, after)}
+    transaction = {"kind": "subscription", "status": "pending", "token": secrets.token_hex(16),
+                   "target": _subscription_target(host), "before": before, "after": after}
+    if host.managed:
+        _validate_subscription_candidate(after)
+    else:
+        original, info = _read(host.config)
+        patched = _adopted_candidate(host, original, before, after)
+        _adopted_sources(host, after)
+        with tempfile.TemporaryDirectory(prefix="validate-adopted-", dir=STATE_DIR) as directory:
+            candidate = Path(directory) / "config.yaml"
+            _write(candidate, patched)
+            _validate_config(host.binary, candidate, host.home)
+        transaction["configuration"] = {
+            "before": _adopted_save_config(original), "after": _adopted_save_config(patched),
+            "mode": stat.S_IMODE(info.st_mode), "uid": info.st_uid, "gid": info.st_gid,
+        }
+        transaction["selections"] = _adopted_selections(host)
     _require(_plan_subscription(_Host(host.policy), args)["revision"] == preview["revision"],
              "Mihomo subscription preview is stale")
     active = _systemctl("is-active", "mihomo.service", check=False)
-    _require(active.stdout.strip() == b"active", "Managed Mihomo service is not running")
-    transaction = {"kind": "subscription", "status": "pending", "token": secrets.token_hex(16),
-                   "target": _subscription_target(host), "before": before, "after": after}
-    _store_transaction(transaction, begin=True)
-    try:
-        _activate_subscriptions(after)
-    except (ValueError, OSError) as error:
-        try:
-            _restore_subscriptions(_Host(host.policy), transaction)
-            _finish_transaction(transaction, "rolled_back")
-        except (ValueError, OSError) as rollback_error:
-            raise RuntimeError("Mihomo subscription apply failed; automatic rollback needs recovery") from rollback_error
-        raise ValueError("Mihomo subscription apply failed; previous profile restored") from error
-    _finish_transaction(transaction, "applied")
-    return {"token": transaction["token"], "revision": preview["revision"], "changed": True}
+    _require(active.stdout.strip() == b"active", "Mihomo service is not running")
+
+    def activate():
+        if host.managed:
+            _activate_subscriptions(after)
+        else:
+            _adopted_activate(host, transaction, after, "after", selections=transaction["selections"])
+
+    return _commit_subscription(host, transaction, activate, preview["revision"],
+                                _subscription_replica_fingerprint(host, after))
 
 
 def _plan_install(host):
@@ -1324,7 +1704,8 @@ def _apply_install(host, args, *, token=None):
             _restore_install(transaction, pending=True)
             _finish_transaction(transaction, "rolled_back")
         except (ValueError, OSError) as rollback_error:
-            raise RuntimeError("Mihomo installation failed; automatic rollback needs recovery") from rollback_error
+            raise MihomoRecoveryError("Mihomo installation failed; automatic rollback needs recovery",
+                                      transaction["token"]) from rollback_error
         raise ValueError("Mihomo installation failed; previous host state restored") from error
     _finish_transaction(transaction, "applied")
     return {"token": transaction["token"], "version": RELEASE, "changed": True}
@@ -1347,7 +1728,7 @@ def _recover(policy):
             _finish_transaction(transaction, "rolled_back")
         else:
             _finish_transaction(transaction, transaction["status"])
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, MihomoRecoveryError) as error:
         raise RuntimeError("Pending Mihomo rollback needs recovery") from error
 
 
@@ -1378,7 +1759,7 @@ def _rollback(host, args):
             _restore_install(transaction)
         _finish_transaction(transaction, "rolled_back")
     except (ValueError, OSError) as error:
-        raise RuntimeError("Mihomo rollback needs recovery") from error
+        raise MihomoRecoveryError("Mihomo rollback needs recovery", transaction["token"]) from error
     return {"rolled_back": True, "changed": True}
 
 
@@ -1448,7 +1829,7 @@ def handle(op, args, policy):
     _require(isinstance(op, str) and op in OPERATIONS, "Unsupported Mihomo operation")
     _require(isinstance(args, dict), "Invalid Mihomo arguments")
     required = set(OPERATIONS[op])
-    optional = {"name", "url", "route"} if op.startswith("mihomo.subscription.") else set()
+    optional = {"name", "url", "route", "group", "exit"} if op.startswith("mihomo.subscription.") else set()
     _require(required <= set(args) <= required | optional, "Invalid Mihomo arguments")
     try:
         if op == "mihomo.inventory":

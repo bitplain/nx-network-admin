@@ -36,7 +36,7 @@ func (c *controller) relayReplicaUpdate(ctx context.Context, tag string, archive
 		return errors.New("Для обновления резерва укажите версию формата vX.Y.Z")
 	}
 	saved := c.enrolled.Load()
-	if saved == nil || saved.Cluster.Mode != "create" || !saved.Cluster.AdminVIP {
+	if saved == nil || !saved.Cluster.AdminVIP || (saved.Cluster.Mode != "create" && saved.Cluster.Mode != "adopt") {
 		return errors.New("Обновление пары доступно на основном узле с настроенной через мастер админкой VIP")
 	}
 	listenIP, _, err := net.SplitHostPort(c.cfg.Listen)

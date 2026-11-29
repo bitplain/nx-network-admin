@@ -136,7 +136,10 @@
             <label id="cluster-vrid-field" hidden>Идентификатор VRRP<input name="vrid" type="number" value="51" min="1" max="255" required disabled></label>
             <div class="span-all check-list" id="cluster-create-options" hidden>
               <label><input type="checkbox" name="copy_mihomo" checked disabled> Перенести подписки и правила управляемого Mihomo</label>
-              <label><input type="checkbox" name="admin_vip" id="cluster-admin-vip" checked disabled> Общий HTTPS-вход в две админки в режиме чтения</label>
+              </div>
+            <div class="span-all check-list">
+              <label><input type="checkbox" name="admin_vip" id="cluster-admin-vip"> <span id="cluster-admin-vip-label">Общий HTTPS-вход и управление через VIP</span></label>
+              <label id="cluster-adopt-fakeip" hidden><input type="checkbox" name="sync_fake_ip" disabled> Синхронизировать Fake-IP (Mihomo перезапустится по очереди)</label>
             </div>
             <label id="cluster-primary-ssh-field" hidden>SSH-порт первого узла<input name="primary_ssh_port" type="number" value="22" min="1" max="65535" required disabled></label>
           </div>

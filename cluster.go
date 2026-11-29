@@ -34,6 +34,7 @@ type clusterInput struct {
 	VRID           int    `json:"vrid"`
 	CopyMihomo     bool   `json:"copy_mihomo,omitempty"`
 	AdminVIP       bool   `json:"admin_vip,omitempty"`
+	SyncFakeIP     bool   `json:"sync_fake_ip,omitempty"`
 	PrimarySSHPort int    `json:"primary_ssh_port,omitempty"`
 }
 
@@ -73,14 +74,15 @@ type clusterPreview struct {
 }
 
 type clusterDraft struct {
-	View     clusterPreview
-	Desired  clusterInput
-	Local    host
-	Signer   ssh.Signer
-	Expected [2]string
-	Clone    bool
-	Mihomo   clusterMihomoFacts
-	Gateway  clusterGatewayFacts
+	View            clusterPreview
+	Desired         clusterInput
+	Local           host
+	Signer          ssh.Signer
+	Expected        [2]string
+	Clone           bool
+	Mihomo          clusterMihomoFacts
+	Gateway         clusterGatewayFacts
+	StandbyRevision string
 }
 
 type clusterView struct {
@@ -120,8 +122,11 @@ func (p clusterInput) validate() error {
 	if p.Mode == "create" && (p.VRID < 1 || p.VRID > 255) {
 		return errors.New("VRRP ID должен быть от 1 до 255")
 	}
-	if p.Mode == "adopt" && (p.CopyMihomo || p.AdminVIP) {
-		return errors.New("Перенос конфигурации и установка админок доступны при создании новой пары")
+	if p.Mode == "adopt" && p.CopyMihomo {
+		return errors.New("Перенос профиля Mihomo доступен при создании новой пары")
+	}
+	if p.SyncFakeIP && (p.Mode != "adopt" || !p.AdminVIP) {
+		return errors.New("Для синхронизации Fake-IP выберите подключение готовой пары с общей админкой")
 	}
 	if p.AdminVIP && (p.PrimarySSHPort < 0 || p.PrimarySSHPort > 65535) {
 		return errors.New("Укажите корректный SSH-порт первого узла")
@@ -155,12 +160,12 @@ func (c *controller) lookupHost(id string) (host, bool) {
 
 func (c *controller) standbyReadOnly(id string) bool {
 	current := c.enrolled.Load()
-	return current != nil && current.Remote.ID == id && current.Cluster.Mode == "adopt"
+	return current != nil && current.Remote.ID == id && current.Cluster.Mode == "adopt" && !current.Cluster.AdminVIP
 }
 
 func (c *controller) readOnly() bool {
 	current := c.enrolled.Load()
-	return c.cfg.ReadOnly || (current != nil && current.Cluster.AdminVIP)
+	return c.cfg.ReadOnly || (current != nil && current.Cluster.Mode != "adopt" && current.Cluster.AdminVIP)
 }
 
 func (c *controller) registeredHosts() []host {
@@ -251,15 +256,18 @@ func (c *controller) clusterStatus(ctx context.Context) clusterView {
 		view.Mode = "adopt"
 	} else {
 		view.Mode = current.Cluster.Mode
-		view.StandbyReadOnly = view.Mode == "adopt"
+		view.StandbyReadOnly = view.Mode == "adopt" && !current.Cluster.AdminVIP
 		if current.Cluster.AdminVIP {
 			view.AdminURL = c.clusterAdminURL(current.Cluster)
 			view.VIPFingerprint = current.VIPFingerprint
 		}
 	}
+	if view.AdminURL == "" && c.cfg.VIPWriteAddress != "" {
+		view.AdminURL = "https://" + c.cfg.VIPWriteAddress + "/"
+	}
 	if failures[0] == nil && failures[1] == nil {
 		view.Owner, view.Status = clusterOwner(active[0], active[1], pair.Hosts[0], pair.Hosts[1])
-	} else if c.readOnly() {
+	} else {
 		for i, failure := range failures {
 			if failure != nil {
 				view.Unreachable = append(view.Unreachable, pair.Hosts[i])
@@ -285,6 +293,9 @@ func validateClusterPair(p clusterInput, left, right clusterFacts) (bool, error)
 		}
 	}
 	if p.Mode == "adopt" {
+		if p.SyncFakeIP && !left.VIPPresent {
+			return false, errors.New("Для подключения совместного Fake-IP откройте мастер на текущем владельце VIP")
+		}
 		if !left.KeepalivedActive || !right.KeepalivedActive || !left.VIPConfigured ||
 			!right.VIPConfigured || left.VIPPresent == right.VIPPresent {
 			return false, errors.New("Нужны два работающих экземпляра Keepalived и ровно один владелец указанного VIP")
@@ -351,7 +362,7 @@ func (c *controller) previewCluster(ctx context.Context, input clusterInput) (cl
 			return clusterPreview{}, errors.New("Для маршрута WireGuard через Mihomo включите перенос профиля Mihomo")
 		}
 	}
-	if gateway.DNSMode == "fake-ip" {
+	if gateway.DNSMode == "fake-ip" || input.SyncFakeIP {
 		if !input.AdminVIP {
 			return clusterPreview{}, errors.New("Для совместного Fake-IP включите единый HTTPS-вход кластера")
 		}
@@ -359,10 +370,13 @@ func (c *controller) previewCluster(ctx context.Context, input clusterInput) (cl
 			return clusterPreview{}, err
 		}
 	}
+	var standbyRevision string
 	if input.AdminVIP {
-		if err := c.clusterAdminPreflight(ctx, input, signer); err != nil {
+		standbyAdmin, err := c.clusterAdminPreflight(ctx, input, signer)
+		if err != nil {
 			return clusterPreview{}, err
 		}
+		standbyRevision = standbyAdmin.Revision
 	}
 	view := clusterPreview{
 		ID: rand.Text(), ExpiresAt: time.Now().Add(5 * time.Minute), Mode: input.Mode,
@@ -371,7 +385,14 @@ func (c *controller) previewCluster(ctx context.Context, input clusterInput) (cl
 	}
 	if input.Mode == "adopt" {
 		view.Owner, _ = clusterOwner(primary.VIPPresent, standby.VIPPresent, local.ID, standbyID)
-		view.Steps = []string{"Установить ограниченный SSH-помощник на резервном узле", "Подключить инвентарь и просматривать текущего владельца VIP"}
+		view.Steps = []string{"Подключить инвентарь через ограниченный SSH и проверить текущего владельца VIP"}
+		if input.AdminVIP {
+			view.AdminURL = c.clusterAdminURL(input)
+			view.Steps = append(view.Steps, "Сохранить предыдущие настройки аддона и подключить обе админки через VIP", "Выдать доступ только к выбранному WireGuard и разрешённым операциям Mihomo")
+		}
+		if input.SyncFakeIP {
+			view.Steps = append(view.Steps, "Проверить конфигурацию Mihomo и включить совместный Fake-IP на резерве, затем на основном")
+		}
 	} else {
 		view.Steps = []string{"Установить ограниченный SSH-помощник и зависимости на резервном узле"}
 		if clone {
@@ -397,7 +418,7 @@ func (c *controller) previewCluster(ctx context.Context, input clusterInput) (cl
 	}
 	c.mu.Lock()
 	c.clusterDraft = &clusterDraft{View: view, Desired: input, Local: local, Signer: signer,
-		Expected: [2]string{primary.Revision, standby.Revision}, Clone: clone, Mihomo: mihomo, Gateway: gateway}
+		Expected: [2]string{primary.Revision, standby.Revision}, Clone: clone, Mihomo: mihomo, Gateway: gateway, StandbyRevision: standbyRevision}
 	c.mu.Unlock()
 	time.AfterFunc(time.Until(view.ExpiresAt), func() {
 		c.mu.Lock()
@@ -467,7 +488,7 @@ func (c *controller) applyCluster(id string) (clusterView, error) {
 		row.Status, row.Detail = "failed", applyErr.Error()
 		if len(row.Receipts) > 0 {
 			row.Status = "rolled_back"
-			if !c.rollbackCluster(current, &row) {
+			if !c.rollbackCluster(current, &row, plan.Signer) {
 				row.Status = "rollback_failed"
 				applyErr = fmt.Errorf("%w. Один из узлов не подтвердил откат изменений", applyErr)
 			}
@@ -491,7 +512,11 @@ func (c *controller) enrollCluster(ctx context.Context, plan *clusterDraft, row 
 	view := clusterView{}
 	current := clusterEnrollment{Cluster: input, LocalID: plan.Local.ID}
 	var err error
-	current.Remote, err = enrollStandby(ctx, c.cfg.StateDir, input, plan.Signer, plan.Gateway.Enabled)
+	if input.Mode == "adopt" && input.AdminVIP {
+		current.Remote, _, err = createStandbyIdentity(c.cfg.StateDir, input)
+	} else {
+		current.Remote, err = enrollStandby(ctx, c.cfg.StateDir, input, plan.Signer, plan.Gateway.Enabled)
+	}
 	if err != nil {
 		return current, view, err
 	}
@@ -500,7 +525,12 @@ func (c *controller) enrollCluster(ctx context.Context, plan *clusterDraft, row 
 	if err != nil {
 		return current, view, err
 	}
-	second, err := c.clusterFacts(ctx, targets[1], input, false)
+	var second clusterFacts
+	if input.Mode == "adopt" && input.AdminVIP {
+		second, err = inspectStandby(ctx, input, plan.Signer)
+	} else {
+		second, err = c.clusterFacts(ctx, targets[1], input, false)
+	}
 	if err != nil {
 		return current, view, err
 	}
@@ -560,9 +590,11 @@ func (c *controller) enrollCluster(ctx context.Context, plan *clusterDraft, row 
 			}
 		}
 	}
-	view, err = c.confirmCluster(ctx, current, targets)
-	if err != nil {
-		return current, view, err
+	if input.Mode != "adopt" || !input.AdminVIP {
+		view, err = c.confirmCluster(ctx, current, targets)
+		if err != nil {
+			return current, view, err
+		}
 	}
 	if input.AdminVIP {
 		fingerprint, err := c.installClusterAdmin(ctx, plan, targets, row)
@@ -570,7 +602,13 @@ func (c *controller) enrollCluster(ctx context.Context, plan *clusterDraft, row 
 			return current, view, err
 		}
 		current.VIPFingerprint = fingerprint
-		view.ReadOnly, view.AdminURL, view.VIPFingerprint = true, c.clusterAdminURL(input), fingerprint
+		if input.Mode == "adopt" {
+			view, err = c.confirmCluster(ctx, current, targets)
+			if err != nil {
+				return current, view, err
+			}
+		}
+		view.ReadOnly, view.AdminURL, view.VIPFingerprint = input.Mode == "create", c.clusterAdminURL(input), fingerprint
 	}
 	raw, err := json.Marshal(current)
 	if err != nil || writePrivateFile(filepath.Join(c.cfg.StateDir, "cluster.json"), raw) != nil {
@@ -582,7 +620,7 @@ func (c *controller) enrollCluster(ctx context.Context, plan *clusterDraft, row 
 
 func (c *controller) confirmCluster(ctx context.Context, current clusterEnrollment, targets [2]host) (clusterView, error) {
 	view := clusterView{Configured: true, Hosts: []string{targets[0].ID, targets[1].ID},
-		Mode: current.Cluster.Mode, VIP: current.Cluster.VIP, Interface: current.Cluster.Interface, StandbyReadOnly: current.Cluster.Mode == "adopt"}
+		Mode: current.Cluster.Mode, VIP: current.Cluster.VIP, Interface: current.Cluster.Interface, StandbyReadOnly: current.Cluster.Mode == "adopt" && !current.Cluster.AdminVIP}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var stableAt time.Time
@@ -624,7 +662,11 @@ func (c *controller) confirmCluster(ctx context.Context, current clusterEnrollme
 	}
 }
 
-func (c *controller) rollbackCluster(current clusterEnrollment, row *job) bool {
+func (c *controller) rollbackCluster(current clusterEnrollment, row *job, signers ...ssh.Signer) bool {
+	var signer ssh.Signer
+	if len(signers) != 0 {
+		signer = signers[0]
+	}
 	resolved := true
 	for _, item := range slices.Backward(slices.Clone(row.Receipts)) {
 		target, _ := c.lookupHost(item.Host)
@@ -648,7 +690,17 @@ func (c *controller) rollbackCluster(current clusterEnrollment, row *job) bool {
 				op = "cluster.ha.rollback"
 			}
 		}
-		err := c.rpc(ctx, target, op, args, &result)
+		var err error
+		if op == "cluster.ha.rollback" && current.Cluster.Mode == "adopt" && item.Host == current.Remote.ID {
+			token, _ := args["token"].(string)
+			if !clusterRollbackToken(token) || signer == nil {
+				err = errRPC
+			} else {
+				_, err = runEnrollmentSSH(ctx, current.Cluster, signer, `/bin/sh -c 'if test -f /var/lib/nx-network-agent/cluster-ha.json; then exec /usr/bin/python3 /usr/local/lib/nx-network-agent/cluster_ha.py --rollback "$1"; fi' -- `+token, nil)
+			}
+		} else {
+			err = c.rpc(ctx, target, op, args, &result)
+		}
 		cancel()
 		if err != nil {
 			resolved = false
@@ -657,6 +709,11 @@ func (c *controller) rollbackCluster(current clusterEnrollment, row *job) bool {
 		}
 	}
 	return resolved
+}
+
+func clusterRollbackToken(token string) bool {
+	decoded, err := hex.DecodeString(token)
+	return len(token) == 32 && err == nil && hex.EncodeToString(decoded) == token
 }
 
 func clusterToken() string {

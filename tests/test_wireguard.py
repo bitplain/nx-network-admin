@@ -43,10 +43,12 @@ class Kernel:
         self.enabled = set()
         self.fail_peer_set = False
         self.partial_peer_set = False
+        self.fail_peer_remove = False
         self.fail_start = False
         self.partial_start = False
         self.commands = []
         self.occupied_port = None
+        self.peer_options = {EXISTING: {"PresharedKey": PSK, "Endpoint": "192.0.2.42:51820", "PersistentKeepalive": "25"}}
 
     def __call__(self, *args, input_data=None):
         self.commands.append(args)
@@ -83,6 +85,9 @@ class Kernel:
             assert peer_word == "peer"
             if action == "remove":
                 self.peers[iface].pop(public_key, None)
+                self.peer_options.pop(public_key, None)
+                if self.fail_peer_remove:
+                    raise ValueError("WireGuard remove failed after applying")
             else:
                 assert action == "allowed-ips"
                 self.peers[iface][public_key] = remaining[0].split(",")
@@ -90,6 +95,19 @@ class Kernel:
                     if self.partial_peer_set:
                         self.peers[iface][public_key] = self.peers[iface][public_key][:1]
                     raise ValueError("WireGuard command failed")
+            return ""
+        if args[:2] == ("wg", "showconf"):
+            return f"[Interface]\nPrivateKey = {PRIVATE}\n" + "".join(
+                f"\n[Peer]\nPublicKey = {public_key}\nAllowedIPs = {', '.join(allowed)}\n"
+                + "".join(f"{k} = {v}\n" for k, v in self.peer_options.get(public_key, {}).items())
+                for public_key, allowed in self.peers[args[2]].items()
+            )
+        if args[:2] == ("wg", "addconf"):
+            self.assert_restore_input(input_data)
+            fields = dict(line.split(" = ", 1) for line in input_data.splitlines()[1:])
+            public_key = fields.pop("PublicKey")
+            self.peers[args[2]][public_key] = fields.pop("AllowedIPs").split(", ")
+            self.peer_options[public_key] = fields
             return ""
         if args == ("wg", "genkey"):
             return NEW_PRIVATE
@@ -133,6 +151,12 @@ class Kernel:
                 raise AssertionError(args)
             return ""
         raise AssertionError(args)
+
+    @staticmethod
+    def assert_restore_input(data):
+        assert data.startswith("[Peer]\n")
+        assert data.count("[Peer]") == 1
+        assert "[Interface]" not in data and "PrivateKey" not in data
 
 
 class WireGuardTests(unittest.TestCase):
@@ -294,6 +318,61 @@ class WireGuardTests(unittest.TestCase):
             self.request("wg.rollback", {"token": result["token"]})
         self.assertEqual(self.config.read_bytes(), current)
         self.assertIn(NEW, self.kernel.peers["wg0"])
+
+    def test_revoke_is_targeted_and_rollback_restores_private_peer_options(self):
+        other = (f"\n# Do not reformat unrelated config\n# peer: second\n[Peer]\nPublicKey = {NEW}\n"
+                 "AllowedIPs = 10.41.0.14/32\n").encode()
+        self.config.write_bytes(ORIGINAL + other)
+        self.kernel.peers["wg0"][NEW] = ["10.41.0.14/32"]
+        original_options = dict(self.kernel.peer_options[EXISTING])
+        result = self.apply("wg.revoke", {"interface": "wg0", "public_key": EXISTING})
+        self.assertTrue(result["summary"]["present"])
+        self.assertNotIn(PSK, json.dumps(result))
+        self.assertNotIn(EXISTING.encode(), self.config.read_bytes())
+        self.assertNotIn(b"# peer: existing", self.config.read_bytes())
+        self.assertTrue(self.config.read_bytes().endswith(other))
+        self.assertEqual(self.kernel.peers["wg0"], {NEW: ["10.41.0.14/32"]})
+        backup = self.state_dir / result["token"] / "before-peer.conf"
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+        self.assertTrue(self.request("wg.rollback", {"token": result["token"]})["rolled_back"])
+        self.assertEqual(self.config.read_bytes(), ORIGINAL + other)
+        self.assertEqual(self.kernel.peer_options[EXISTING], original_options)
+        self.assertEqual(self.kernel.peers["wg0"][NEW], ["10.41.0.14/32"])
+        self.assertFalse(any(command[0] == "systemctl" for command in self.kernel.commands))
+
+    def test_revoke_absence_is_a_no_op_with_a_revision(self):
+        args = {"interface": "wg0", "public_key": NEW}
+        result = self.apply("wg.revoke", args)
+        self.assertFalse(result["summary"]["present"])
+        self.assertNotIn("token", result)
+        self.assertFalse(self.state_dir.exists())
+        self.assertEqual(self.config.read_bytes(), ORIGINAL)
+        preview = self.request("wg.revoke.preview", args)
+        self.apply("wg.peer", self.peer_args())
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.request("wg.revoke.apply", {**args, "revision": preview["revision"]})
+        self.assertIn(NEW, self.kernel.peers["wg0"])
+
+    def test_revoke_detects_key_options_drift_but_accepts_roaming(self):
+        args = {"interface": "wg0", "public_key": EXISTING}
+        preview = self.request("wg.revoke.preview", args)
+        self.kernel.peer_options[EXISTING]["PersistentKeepalive"] = "10"
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.request("wg.revoke.apply", {**args, "revision": preview["revision"]})
+        preview = self.request("wg.revoke.preview", args)
+        self.kernel.peer_options[EXISTING]["Endpoint"] = "192.0.2.43:51820"
+        result = self.request("wg.revoke.apply", {**args, "revision": preview["revision"]})
+        self.request("wg.rollback", {"token": result["token"]})
+        self.assertEqual(self.kernel.peer_options[EXISTING]["Endpoint"], "192.0.2.43:51820")
+
+    def test_revoke_command_failure_restores_persisted_and_live_peer(self):
+        self.kernel.fail_peer_remove = True
+        args = {"interface": "wg0", "public_key": EXISTING}
+        with self.assertRaisesRegex(ValueError, "was rolled back"):
+            self.apply("wg.revoke", args)
+        self.assertEqual(self.config.read_bytes(), ORIGINAL)
+        self.assertIn(EXISTING, self.kernel.peers["wg0"])
+        self.assertEqual(self.kernel.peer_options[EXISTING]["PresharedKey"], PSK)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,14 @@ class WireGuardError(ValueError):
     """A message safe to return over the agent protocol."""
 
 
+class WireGuardRecoveryError(WireGuardError):
+    uncertain = True
+
+    def __init__(self, token):
+        super().__init__("WireGuard change failed and rollback needs attention")
+        self.recovery_token = token
+
+
 def _require_root():
     if os.geteuid() != 0:
         raise WireGuardError("WireGuard operations require the root host agent")
@@ -425,16 +433,10 @@ def _validate_interface_addresses(values):
     return addresses
 
 
-def _peer_preflight(args, policy):
+def _peer_host_state(args, policy):
     name = _name(args["interface"])
     if name not in policy.get("interfaces", []) and not name.startswith(MANAGED_PREFIX):
         raise WireGuardError("WireGuard interface is outside the configured scope")
-    peer_name = args["name"]
-    if not isinstance(peer_name, str) or not PEER_NAME.fullmatch(peer_name) or peer_name != peer_name.strip():
-        raise WireGuardError("Invalid WireGuard peer name")
-    public_key = _key(args["public_key"])
-    networks = _requested_cidrs(args["allowed_ips"], _network)
-    _no_internal_overlap(networks)
     configs, runtime, addresses = _configs(), _runtime(), _addresses()
     if name not in configs or name not in runtime or not runtime[name].public_key:
         raise WireGuardError("Peer changes require an active WireGuard interface with a persistent configuration")
@@ -443,6 +445,17 @@ def _peer_preflight(args, policy):
         raise WireGuardError("WireGuard configuration changed during inspection")
     if not config.has_interface or config.save_config:
         raise WireGuardError("Peer changes require a WireGuard Interface section and SaveConfig disabled")
+    return name, configs, runtime, addresses, config
+
+
+def _peer_preflight(args, policy):
+    peer_name = args["name"]
+    if not isinstance(peer_name, str) or not PEER_NAME.fullmatch(peer_name) or peer_name != peer_name.strip():
+        raise WireGuardError("Invalid WireGuard peer name")
+    public_key = _key(args["public_key"])
+    networks = _requested_cidrs(args["allowed_ips"], _network)
+    _no_internal_overlap(networks)
+    name, configs, runtime, addresses, config = _peer_host_state(args, policy)
     live = runtime[name]
     if public_key in config.peers or public_key in live.peers or public_key == live.public_key:
         raise WireGuardError("WireGuard public key already belongs to this interface")
@@ -464,6 +477,69 @@ def _peer_preflight(args, policy):
                "allowed_ips": list(_sorted_networks(networks))}
     revision = _digest({"request": summary, "current": _interface_revision(config, live, addresses.get(name, set()))})
     return summary, revision, config, live
+
+
+def _peer_sections(data, key):
+    """Locate one peer without reformatting the rest of a wg-quick file."""
+    lines = data.splitlines(keepends=True)
+    bare = [line.partition(b"#")[0].strip() for line in lines]
+    headers = [index for index, line in enumerate(bare) if line.startswith(b"[") and line.endswith(b"]")]
+    public_key = key.encode()
+    for start, end in zip(headers, headers[1:] + [len(lines)]):
+        if bare[start].lower() != b"[peer]":
+            continue
+        public_keys = []
+        for line in bare[start + 1:end]:
+            field, _, value = line.partition(b"=")
+            if field.strip().lower() == b"publickey":
+                public_keys.append(value.strip())
+        if public_key not in public_keys:
+            continue
+        if len(public_keys) != 1:
+            raise WireGuardError("Ambiguous WireGuard peer public key in this section")
+        while end > start + 1 and not bare[end - 1]:
+            end -= 1
+        before = lines[:start]
+        # Preserve comments between peers except for the removed peer's own label.
+        for index in range(start - 1, -1, -1):
+            if bare[index]:
+                break
+            if lines[index].lstrip().lower().startswith(b"# peer:"):
+                del before[index]
+                break
+        return b"".join(lines[start:end]), b"".join(before + lines[end:])
+    raise WireGuardError("WireGuard peer section could not be identified")
+
+
+def _runtime_peer_section(name, key):
+    section, _ = _peer_sections((_run("wg", "showconf", name) + "\n").encode(), key)
+    return section
+
+
+def _fixed_peer_digest(section):
+    # A roaming endpoint can change between preview, apply, and rollback.
+    return _sha(b"\n".join(line for line in section.splitlines()
+                           if line.partition(b"=")[0].strip().lower() != b"endpoint"))
+
+
+def _revoke_preflight(args, policy):
+    key = _key(args["public_key"])
+    name, _, runtime, addresses, config = _peer_host_state(args, policy)
+    live = runtime[name]
+    if (key in config.peers) != (key in live.peers) or config.peers.get(key) != live.peers.get(key):
+        raise WireGuardError("WireGuard peer differs between persistent and live state")
+    present = key in live.peers
+    summary = {"interface": name, "public_key": key, "present": present,
+               "name": config.names.get(key, ""), "allowed_ips": list(live.peers.get(key, ()))}
+    runtime_section = installed = None
+    if present:
+        _, installed = _peer_sections(config.data, key)
+        runtime_section = _runtime_peer_section(name, key)
+    revision = _digest({
+        "request": summary, "current": _interface_revision(config, live, addresses.get(name, set())),
+        "runtime_options": _fixed_peer_digest(runtime_section) if present else None,
+    })
+    return summary, revision, config, live, installed, runtime_section
 
 
 def _interface_preflight(args, policy):
@@ -514,13 +590,15 @@ def _store_state(path, state):
     _write_file(path / "state.json", json.dumps(state, sort_keys=True).encode())
 
 
-def _record(state, before=None, *, token=None):
+def _record(state, before=None, *, token=None, runtime_before=None):
     STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     _private_dir(STATE_DIR)
     path = _state_path(secrets.token_hex(16) if token is None else token)
     path.mkdir(mode=0o700)
     if before is not None:
         _write_file(path / "before.conf", before, exclusive=True)
+    if runtime_before is not None:
+        _write_file(path / "before-peer.conf", runtime_before, exclusive=True)
     _store_state(path, state)
     _sync_dir(STATE_DIR)
     return path
@@ -571,6 +649,37 @@ def _restore_peer(path, state):
     if (
         _current_digest(target) != state["before_config"]
         or _digest(_live_interface(name, state["server_public_key"]).peers) != state["before_peers"]
+    ):
+        raise WireGuardError("WireGuard peer rollback verification failed")
+
+
+def _restore_revoked_peer(path, state):
+    name, key = state["interface"], state["public_key"]
+    target = CONFIG_DIR / f"{name}.conf"
+    current = _current_digest(target)
+    peers = dict(_live_interface(name, state["server_public_key"]).peers)
+    existing = peers.pop(key, None)
+    if (
+        current not in {state["before_config"], state["after_config"]}
+        or _digest(peers) != state["after_peers"]
+        or existing is not None and list(existing) != state["allowed_ips"]
+    ):
+        raise WireGuardError("WireGuard rollback refused because configuration or live peers changed")
+    before = _read_file(path / "before.conf", private=True)
+    peer = _read_file(path / "before-peer.conf", private=True)
+    if _sha(before) != state["before_config"] or _sha(peer) != state["before_runtime"]:
+        raise WireGuardError("WireGuard backup failed integrity verification")
+    expected_options = _fixed_peer_digest(peer)
+    if existing is not None and _fixed_peer_digest(_runtime_peer_section(name, key)) != expected_options:
+        raise WireGuardError("WireGuard rollback refused because peer settings changed")
+    if existing is None:
+        _run("wg", "addconf", name, "/dev/stdin", input_data=peer.decode())
+    if current == state["after_config"]:
+        _write_file(target, before)
+    if (
+        _current_digest(target) != state["before_config"]
+        or _digest(_live_interface(name, state["server_public_key"]).peers) != state["before_peers"]
+        or _fixed_peer_digest(_runtime_peer_section(name, key)) != expected_options
     ):
         raise WireGuardError("WireGuard peer rollback verification failed")
 
@@ -633,6 +742,8 @@ def _restore_interface(state):
 def _restore(path, state):
     if state["kind"] == "peer":
         _restore_peer(path, state)
+    elif state["kind"] == "revoked_peer":
+        _restore_revoked_peer(path, state)
     else:
         _restore_interface(state)
     state["status"] = "rolled_back"
@@ -643,7 +754,7 @@ def _recover(path, state):
     try:
         _restore(path, state)
     except (OSError, KeyError, TypeError, ValueError):
-        raise WireGuardError(f"WireGuard change failed and rollback needs attention. Token {path.name}") from None
+        raise WireGuardRecoveryError(path.name) from None
     raise WireGuardError("WireGuard change failed and was rolled back") from None
 
 
@@ -673,6 +784,41 @@ def _apply_peer(summary, config, live):
         after_live = _live_interface(name, live.public_key)
         if _sha(after.data) != state["after_config"] or _digest(after_live.peers) != state["after_peers"]:
             raise WireGuardError("WireGuard peer change could not be verified")
+        revision = _interface_revision(after, after_live, _addresses().get(name, set()))
+        _store_state(path, {**state, "status": "committed"})
+    except (OSError, KeyError, TypeError, ValueError):
+        _recover(path, state)
+    return {"token": path.name, "summary": summary, "revision": revision}
+
+
+def _revoke_peer(summary, revision, config, live, installed, runtime_section):
+    if not summary["present"]:
+        return {"summary": summary, "revision": revision}
+    name, key = summary["interface"], summary["public_key"]
+    target = CONFIG_DIR / f"{name}.conf"
+    peers = dict(live.peers)
+    del peers[key]
+    state = {
+        "kind": "revoked_peer", "interface": name, "public_key": key, "status": "prepared",
+        "server_public_key": live.public_key, "allowed_ips": summary["allowed_ips"],
+        "before_config": _sha(config.data), "after_config": _sha(installed),
+        "before_peers": _digest(live.peers), "after_peers": _digest(peers),
+        "before_runtime": _sha(runtime_section),
+    }
+    if (
+        _current_digest(target) != state["before_config"]
+        or _digest(_live_interface(name, live.public_key).peers) != state["before_peers"]
+        or _fixed_peer_digest(_runtime_peer_section(name, key)) != _fixed_peer_digest(runtime_section)
+    ):
+        raise WireGuardError("WireGuard interface changed during apply")
+    path = _record(state, config.data, runtime_before=runtime_section)
+    try:
+        _write_file(target, installed)
+        _run("wg", "set", name, "peer", key, "remove")
+        after = _read_config(target, private=True)
+        after_live = _live_interface(name, live.public_key)
+        if _sha(after.data) != state["after_config"] or _digest(after_live.peers) != state["after_peers"]:
+            raise WireGuardError("WireGuard revocation could not be verified")
         revision = _interface_revision(after, after_live, _addresses().get(name, set()))
         _store_state(path, {**state, "status": "committed"})
     except (OSError, KeyError, TypeError, ValueError):
@@ -726,7 +872,7 @@ def _rollback(args, policy):
     name = _name(state["interface"])
     if name not in policy.get("interfaces", []) and not name.startswith(MANAGED_PREFIX):
         raise WireGuardError("WireGuard interface is outside the configured scope")
-    if state["kind"] not in {"peer", "interface"} or state["status"] not in {"prepared", "committed", "rolled_back"}:
+    if state["kind"] not in {"peer", "revoked_peer", "interface"} or state["status"] not in {"prepared", "committed", "rolled_back"}:
         raise WireGuardError("Invalid WireGuard rollback record")
     if state["status"] != "rolled_back":
         _check_config_dir()
@@ -741,6 +887,8 @@ def handle(op, args, policy):
         "wg.inventory": set(),
         "wg.peer.preview": {"interface", "name", "public_key", "allowed_ips"},
         "wg.peer.apply": {"interface", "name", "public_key", "allowed_ips", "revision"},
+        "wg.revoke.preview": {"interface", "public_key"},
+        "wg.revoke.apply": {"interface", "public_key", "revision"},
         "wg.interface.preview": {"interface", "addresses", "port"},
         "wg.interface.apply": {"interface", "addresses", "port", "revision"},
         "wg.rollback": {"token"},
@@ -757,6 +905,11 @@ def handle(op, args, policy):
             if op.endswith(".apply"):
                 _matches(args["revision"], revision)
                 return _apply_peer(summary, config, live)
+        elif op.startswith("wg.revoke."):
+            summary, revision, config, live, installed, runtime_section = _revoke_preflight(args, policy)
+            if op.endswith(".apply"):
+                _matches(args["revision"], revision)
+                return _revoke_peer(summary, revision, config, live, installed, runtime_section)
         else:
             summary, revision = _interface_preflight(args, policy)
             if op.endswith(".apply"):

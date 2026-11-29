@@ -10,6 +10,7 @@ const sections = {
 };
 const operations = {
   "wg.peer": "Выдать профиль WireGuard",
+  "wg.revoke": "Отозвать профиль WireGuard",
   "wg.interface": "Создать интерфейс WireGuard",
   gateway: "Направить WireGuard через Mihomo",
   "mihomo.install": "Установить Mihomo",
@@ -23,10 +24,15 @@ const subscriptionActions = {
   delete: "Удалить VPN-подписку",
   refresh: "Обновить VPN-подписку",
   route: "Изменить маршрут",
+  select: "Выбрать выход подписки",
 };
 const subscriptionRoutes = {
   direct: "Напрямую",
   vpn: "Через VPN",
+};
+const subscriptionGroupRoutes = {
+  direct: "Скрыты в группах",
+  vpn: "Доступны в группах",
 };
 const subscriptionNamePattern = "[A-Za-z0-9][A-Za-z0-9_.\\-]{0,63}";
 const subscriptionName = new RegExp("^" + subscriptionNamePattern + "$");
@@ -36,6 +42,7 @@ const statuses = {
   rollback_failed: ["Ошибка отката", "error"],
   failed: ["Ошибка", "error"],
   unknown: ["Требуется проверка", "warn"],
+  resolved: ["Сверено оператором", "ok"],
   applying: ["Применяется", "warn"],
   rolling_back: ["Откатывается", "warn"],
 };
@@ -66,7 +73,7 @@ const telegramDelivery = {
 const clusterModes = {
   adopt: {
     label: "Подключение готового кластера",
-    help: "Аддон обнаружит владельца VIP и добавит резервный узел для чтения. Настройки Keepalived и WireGuard сохранятся.",
+    help: "Аддон проверит владельца VIP и включит выбранный доступ. Настройки Keepalived и WireGuard сохранятся.",
   },
   create: {
     label: "Создание кластера с новым VIP",
@@ -83,6 +90,7 @@ const clusterStatuses = {
 const state = {
   hosts: [],
   readOnly: null,
+  clusterWrites: false,
   cluster: null,
   inventory: new Map(),
   observers: new Map(),
@@ -328,13 +336,16 @@ function clusterField(name) {
 function updateClusterMode() {
   const mode = clusterField("mode").value;
   const create = mode === "create";
-  const vipAdmin = create && clusterField("admin_vip").checked;
+  const vipAdmin = clusterField("admin_vip").checked;
+  get("cluster-admin-vip-label").textContent = create ?
+    "Общий HTTPS-вход в режиме чтения" : "Общий HTTPS-вход и управление через VIP";
+  get("cluster-adopt-fakeip").hidden = create || !vipAdmin;
+  clusterField("sync_fake_ip").disabled = create || !vipAdmin;
   get("cluster-mode-help").textContent = clusterModes[mode].help;
   get("cluster-vrid-field").hidden = !create;
   clusterField("vrid").disabled = !create;
   get("cluster-create-options").hidden = !create;
   clusterField("copy_mihomo").disabled = !create;
-  clusterField("admin_vip").disabled = !create;
   get("cluster-primary-ssh-field").hidden = !vipAdmin;
   clusterField("primary_ssh_port").disabled = !vipAdmin;
 }
@@ -473,8 +484,11 @@ async function previewCluster(event) {
   if (mode === "create") {
     request.vrid = Number(clusterField("vrid").value);
     request.copy_mihomo = clusterField("copy_mihomo").checked;
-    request.admin_vip = clusterField("admin_vip").checked;
-    if (request.admin_vip) request.primary_ssh_port = Number(clusterField("primary_ssh_port").value);
+  }
+  request.admin_vip = clusterField("admin_vip").checked;
+  if (request.admin_vip) {
+    request.primary_ssh_port = Number(clusterField("primary_ssh_port").value);
+    if (mode === "adopt") request.sync_fake_ip = clusterField("sync_fake_ip").checked;
   }
   state.clusterPending = true;
   clusterField("private_key").value = "";
@@ -844,7 +858,10 @@ function renderPeers() {
     return;
   }
 
-  const [scroll, body] = makeTable(["Клиент / публичный ключ", "Allowed IPs", "Интерфейс", ...state.hosts.map((host) => host.label || host.id)], "Состояние клиентов WireGuard по узлам");
+  const writable = state.readOnly === false;
+  const headers = ["Клиент / публичный ключ", "Allowed IPs", "Интерфейс", ...state.hosts.map((host) => host.label || host.id)];
+  if (writable) headers.push("Действия");
+  const [scroll, body] = makeTable(headers, "Состояние клиентов WireGuard по узлам");
   for (const peer of filtered) {
     const row = body.insertRow();
     const identity = element("td", "peer-cell");
@@ -856,6 +873,15 @@ function renderPeers() {
     const device = element("td");
     device.append(element("code", "", peer.interface));
     row.append(identity, addresses, device, ...state.hosts.map((host) => nodeCell(host, peer)));
+    if (writable) {
+      const actions = element("td");
+      if (revokeChoices(peer).length) {
+        const revoke = button("Отозвать", () => openOperation("wg.revoke", "", peer), "button dangerous compact");
+        revoke.setAttribute("aria-label", "Отозвать профиль " + ([...peer.names][0] || [...peer.addresses][0] || peer.publicKey));
+        actions.append(revoke);
+      }
+      row.append(actions);
+    }
   }
   get("peers").replaceChildren(scroll);
 }
@@ -866,19 +892,22 @@ function renderSubscriptions(host, mihomo) {
   const info = element("div");
   info.append(element("h3", "", "VPN-подписки"));
   const managed = mihomo.subscriptions_managed === true;
+  const groups = values(mihomo.subscription_groups);
+  const routes = groups.length ? subscriptionGroupRoutes : subscriptionRoutes;
   const editable = managed && state.readOnly === false && host.read_only !== true;
   const subscriptions = values(mihomo.subscriptions);
   const actions = element("div", "actions");
-  if (managed && Object.hasOwn(subscriptionRoutes, mihomo.route)) {
+  if (managed && Object.hasOwn(routes, mihomo.route)) {
     const route = element("p", "subscription-route");
-    route.append(element("span", "muted", "Маршрут управляемых правил"), tag(subscriptionRoutes[mihomo.route], mihomo.route === "vpn" ? "ok" : ""));
+    route.append(element("span", "muted", groups.length ? "Выходы подписок" : "Маршрут управляемых правил"), tag(routes[mihomo.route], mihomo.route === "vpn" ? "ok" : ""));
     info.append(route);
+    if (groups.length) info.append(element("p", "muted", "Группы Mihomo · " + groups.join(", ")));
   }
   if (editable) {
-    if (subscriptions.length) actions.append(button("Изменить маршрут", () => openOperation("mihomo.subscription", host.id, { action: "route" })));
+    if (subscriptions.length) actions.append(button(groups.length ? "Настроить доступность выходов" : "Изменить маршрут", () => openOperation("mihomo.subscription", host.id, { action: "route" })));
     actions.append(button("Добавить подписку", () => openOperation("mihomo.subscription", host.id, { action: "upsert" }), "button primary compact"));
   } else if (!managed) {
-    info.append(element("p", "muted", "Изменения доступны для установок под управлением NX Network Admin."));
+    info.append(element("p", "muted", "Управление подписками выключено в политике хоста."));
   }
   head.append(info, actions);
   section.append(head);
@@ -907,7 +936,9 @@ function renderSubscriptions(host, mihomo) {
     row.append(description);
     if (editable) {
       const rowActions = element("div", "actions");
-      for (const [action, label] of [["refresh", "Обновить"], ["upsert", "Заменить ссылку"], ["delete", "Удалить"]]) {
+      const controls = [["refresh", "Обновить"], ["upsert", "Заменить ссылку"], ["delete", "Удалить"]];
+      if (groups.length && mihomo.route === "vpn" && item.exits.length) controls.unshift(["select", "Выбрать выход"]);
+      for (const [action, label] of controls) {
         const control = button(label, () => openOperation("mihomo.subscription", host.id, { action, name: item.name }));
         const target = action === "upsert" ? " подписки " : " подписку ";
         control.setAttribute("aria-label", label + target + item.name);
@@ -1007,8 +1038,9 @@ function renderActions() {
   const canWrite = state.readOnly === false;
   get("read-only-mode").hidden = state.readOnly !== true;
   for (const action of document.querySelectorAll("[data-operation]")) {
-    action.hidden = !canWrite;
-    action.disabled = !canWrite || targetChoices(action.dataset.operation).length === 0;
+    const available = !state.clusterWrites || clusterWriteKinds.has(action.dataset.operation);
+    action.hidden = !canWrite || !available;
+    action.disabled = !canWrite || !available || targetChoices(action.dataset.operation).length === 0;
   }
   get("open-probe").hidden = !canWrite;
   get("open-probe").disabled = probeHosts().length === 0;
@@ -1028,6 +1060,7 @@ async function refresh() {
       try {
         const data = await api("/api/hosts");
         state.readOnly = data.read_only === true;
+        state.clusterWrites = data.cluster_writes === true;
         renderActions();
         const hosts = values(data.hosts).filter((host) => typeof host?.id === "string" && host.id);
         const entries = await Promise.all(hosts.map(async (host) => {
@@ -1043,6 +1076,7 @@ async function refresh() {
         state.observers = new Map(entries.map(([id, entry]) => [id, observerResult(entry, state.observers.get(id))]));
       } catch (error) {
         state.readOnly = null;
+        state.clusterWrites = false;
         state.hosts = [];
         state.cluster = null;
         state.inventory.clear();
@@ -1078,13 +1112,16 @@ async function refresh() {
   });
 }
 
+const clusterWriteKinds = new Set(["wg.peer", "wg.revoke", "mihomo.rules", "mihomo.subscription"]);
+
 function eligibleHosts(kind) {
-  if (state.readOnly !== false) return [];
+  if (state.readOnly !== false || (state.clusterWrites && !clusterWriteKinds.has(kind))) return [];
   return state.hosts.filter(({ id, kind: hostKind, local, read_only: readOnly }) => {
     if (readOnly === true) return false;
     const data = inventory(id);
     switch (kind) {
-      case "wg.peer": return values(data.wireguard?.interfaces).length > 0;
+      case "wg.peer":
+      case "wg.revoke": return values(data.wireguard?.interfaces).length > 0;
       case "wg.interface": return (hostKind === "apu" || local === true) && Boolean(data.wireguard);
       case "gateway": return data.gateway?.supported === true && data.gateway.status === "disabled" && gatewayInterfaces(id).length > 0;
       case "mihomo.install": return data.mihomo?.installed === false;
@@ -1140,11 +1177,32 @@ function gatewayInterfaces(id) {
     .filter((name) => !cluster?.hosts.includes(id) || name !== cluster.interface);
 }
 
+function revokeChoices(peer) {
+  if (!peer) return [];
+  const eligible = eligibleHosts("wg.revoke");
+  const pair = state.cluster;
+  const selected = pair?.interface === peer.interface;
+  const matching = ({ id }) => {
+    const row = peer.nodes.get(id);
+    return row?.configured === true && row.runtime === true;
+  };
+  const choices = eligible.filter((host) => matching(host) && (!selected || !pair.hosts.includes(host.id)))
+    .map((host) => ({ ids: [host.id], label: hostName(host.id) }));
+  if (selected && pair.hosts.every((id) => eligible.some((host) => host.id === id) &&
+    values(inventory(id).wireguard?.interfaces).some((item) => item.name === peer.interface)) &&
+    pair.hosts.some((id) => matching({ id })) &&
+    pair.hosts.every((id) => !peer.nodes.has(id) || matching({ id }))) {
+    choices.unshift({ ids: pair.hosts, label: "Пара HA · " + pair.hosts.map(hostName).join(" / ") });
+  }
+  return state.clusterWrites ? choices.filter((choice) => choice.ids.length === 2) : choices;
+}
+
 function targetChoices(kind, id = "", provider = null) {
+  if (kind === "wg.revoke") return revokeChoices(provider);
   const hosts = eligibleHosts(kind);
   const single = hosts.filter((host) => (!id || host.id === id) &&
     (kind !== "wg.peer" || peerInterfaces([host.id]).length));
-  const choices = single.map((host) => ({ ids: [host.id], label: hostName(host.id) }));
+  const choices = state.clusterWrites ? [] : single.map((host) => ({ ids: [host.id], label: hostName(host.id) }));
   const { cluster } = state;
   if (!cluster || !cluster.hosts.every((hostId) => hosts.some((host) => host.id === hostId))) return choices;
   const pair = { ids: cluster.hosts, label: "Пара HA · " + cluster.hosts.map(hostName).join(" / ") };
@@ -1155,6 +1213,10 @@ function targetChoices(kind, id = "", provider = null) {
   if (kind === "mihomo.rules" && cluster.hosts.includes(id) && cluster.hosts.every((hostId) =>
     values(inventory(hostId).mihomo?.providers).some((item) => item.name === provider?.name && item.editable !== false && Array.isArray(item.rules)))) {
     choices.push(pair);
+  }
+  if (kind === "mihomo.subscription" && cluster.hosts.includes(id) && cluster.hosts.every((hostId) =>
+    !provider?.name || provider.action === "upsert" || values(inventory(hostId).mihomo.subscriptions).some((item) => item.name === provider.name))) {
+    choices.unshift(pair);
   }
   return choices;
 }
@@ -1257,7 +1319,7 @@ function ruleFields(rules) {
   return group;
 }
 
-function subscriptionFields(action, name, currentRoute) {
+function subscriptionFields(action, name, mihomo) {
   const hiddenAction = element("input");
   hiddenAction.type = "hidden";
   hiddenAction.name = "action";
@@ -1269,18 +1331,38 @@ function subscriptionFields(action, name, currentRoute) {
   if (action === "upsert") {
     fields.push(textField({ id: "subscription-url", name: "url", label: "HTTPS-ссылка подписки", type: "password", autocomplete: "new-password", inputMode: "url", maxLength: 4096, help: "Поддерживаются YAML Mihomo/Clash и списки URI, в том числе в Base64. При повторном предпросмотре вставьте ссылку заново.", full: true, required: true }));
   }
+  if (action === "select") {
+    const selected = values(mihomo.subscriptions).find((item) => item.name === name);
+    const choices = [
+      ["group", "Группа Mihomo", values(mihomo.subscription_groups).map((group) => [group, group])],
+      ["exit", "Выход подписки", values(selected?.exits).map((exit, index) => [String(index + 1), exit])],
+    ];
+    for (const [key, title, options] of choices) {
+      const label = element("label");
+      const select = element("select");
+      select.name = key;
+      select.required = true;
+      selectOptions(select, options, "Выберите значение");
+      label.append(element("span", "", title), select);
+      fields.push(label);
+    }
+  }
   if (action === "upsert" || action === "route") {
+    const groups = values(mihomo.subscription_groups);
+    const routes = groups.length ? subscriptionGroupRoutes : subscriptionRoutes;
     const label = element("label", "span-all");
-    const title = element("span", "", "Маршрут управляемых правил");
+    const title = element("span", "", groups.length ? "Доступность выходов в группах" : "Маршрут управляемых правил");
     title.id = "subscription-route-label";
-    const help = element("span", "help", "Через VPN идут соединения, совпавшие с управляемыми правилами этого узла. Остальной трафик идёт напрямую.");
+    const help = element("span", "help", groups.length ?
+      "Выходы добавляются в группы " + groups.join(", ") + ". Текущий выбор группы сохраняется." :
+      "Через VPN идут соединения, совпавшие с управляемыми правилами этого узла. Остальной трафик идёт напрямую.");
     help.id = "subscription-route-help";
     const route = element("select");
     route.name = "route";
     route.setAttribute("aria-labelledby", title.id);
     route.setAttribute("aria-describedby", help.id);
-    selectOptions(route, Object.entries(subscriptionRoutes), action === "upsert" ? "Сохранить текущий маршрут" : "");
-    if (action === "route" && Object.hasOwn(subscriptionRoutes, currentRoute)) route.value = currentRoute;
+    selectOptions(route, Object.entries(routes), action === "upsert" ? "Сохранить текущий режим" : "");
+    if (action === "route" && Object.hasOwn(routes, mihomo.route)) route.value = mihomo.route;
     label.append(title, route, help);
     fields.push(label);
   }
@@ -1298,11 +1380,12 @@ function openOperation(kind, id = "", details = null) {
   const subscription = kind === "mihomo.subscription";
   get("editor-heading").textContent = subscription ? subscriptionActions[details.action] : operations[kind];
   get("editor-context").textContent = kind.startsWith("wg.") || kind === "gateway" ? "WireGuard" : "Mihomo";
-  const remove = subscription && details.action === "delete";
+  const revoke = kind === "wg.revoke";
+  const remove = revoke || subscription && details.action === "delete";
   const applyButton = get("apply-plan");
   applyButton.classList.toggle("primary", !remove);
   applyButton.classList.toggle("dangerous", remove);
-  applyButton.dataset.label = remove ? "Подтвердить и удалить" : "Подтвердить и применить";
+  applyButton.dataset.label = revoke ? "Подтвердить и отозвать" : remove ? "Подтвердить и удалить" : "Подтвердить и применить";
   applyButton.textContent = applyButton.dataset.label;
   notice("editor-error");
   notice("apply-error");
@@ -1325,6 +1408,10 @@ function openOperation(kind, id = "", details = null) {
 
   let fields = [];
   if (kind === "wg.peer") fields = peerFields();
+  if (revoke) fields = [
+    textField({ name: "interface", label: "Интерфейс", value: details.interface, readOnly: true }),
+    textField({ name: "public_key", label: "Публичный ключ клиента", value: details.publicKey, readOnly: true }),
+  ];
   if (kind === "wg.interface") fields = interfaceFields();
   if (kind === "gateway") fields = [interfaceSelect()];
   if (kind === "mihomo.rules" && details) {
@@ -1333,7 +1420,7 @@ function openOperation(kind, id = "", details = null) {
       ruleFields(values(details.rules)),
     ];
   }
-  if (subscription) fields = subscriptionFields(details.action, details.name, inventory(id).mihomo.route);
+  if (subscription) fields = subscriptionFields(details.action, details.name, inventory(id).mihomo);
   get("plan-fields").replaceChildren(...fields);
   renderPlanInterfaces();
   get("editor").showModal();
@@ -1347,6 +1434,7 @@ function readPlan() {
   if (!hosts.length) throw new Error("Выберите хотя бы один узел.");
   const plan = { kind, hosts };
   if (kind.startsWith("wg.") || kind === "gateway") plan.interface = read("interface");
+  if (kind === "wg.revoke") plan.public_key = read("public_key");
   if (kind === "wg.peer") {
     plan.name = read("name");
     plan.allowed_ips = splitList(read("allowed_ips"));
@@ -1377,6 +1465,10 @@ function readPlan() {
         throw new Error(invalidURL);
       }
       plan.url = url;
+    }
+    if (plan.action === "select") {
+      plan.group = read("group");
+      plan.exit = Number(read("exit"));
     }
   }
   return plan;
@@ -1411,6 +1503,7 @@ const labels = {
   interfaces: "Интерфейсы",
   interface: "Интерфейс",
   public_key: "Публичный ключ",
+  present: "Клиент найден на узле",
   addresses: "Адреса",
   allowed_ips: "Allowed IPs",
   provider: "Поставщик правил",
@@ -1492,10 +1585,14 @@ function renderPreview(plan, request) {
     const revision = subscription ? subscriptionPublicText(host.revision) : host.revision;
     if (revision) item.append(element("p", "mono", "Ревизия " + revision));
     if (subscription) {
-      const { route, subscription_count } = host.summary || {};
+      const { route, subscription_count, group, exit_label } = host.summary || {};
+      const groups = values(inventory(host.id).mihomo?.subscription_groups);
+      const routes = groups.length ? subscriptionGroupRoutes : subscriptionRoutes;
       item.append(detailList([
         ["Подписка", request.name],
-        ["Маршрут управляемых правил", Object.hasOwn(subscriptionRoutes, route) ? subscriptionRoutes[route] : ""],
+        ["Группа Mihomo", subscriptionPublicText(group)],
+        ["Выход подписки", subscriptionPublicText(exit_label)],
+        [groups.length ? "Доступность выходов в группах" : "Маршрут управляемых правил", Object.hasOwn(routes, route) ? routes[route] : ""],
         ["Подписок после применения", Number.isInteger(subscription_count) ? subscription_count : null],
       ]));
     } else if (host.summary) {

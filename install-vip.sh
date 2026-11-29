@@ -86,7 +86,7 @@ def account_group():
 
 
 def configuration(args, directory):
-    return json.dumps({
+    config = {
         "listen": args.listen,
         "tls_cert": str(directory / "vip.crt"),
         "tls_key": str(directory / "vip.key"),
@@ -95,7 +95,10 @@ def configuration(args, directory):
             {"address": args.peer, "tls_cert": str(directory / "peer.crt")},
         ],
         "allowed_clients": args.allow_client,
-    }, indent=2).encode() + b"\n"
+    }
+    if args.allow_writes:
+        config["allow_writes"] = True
+    return json.dumps(config, indent=2).encode() + b"\n"
 
 
 def wait_for_listener(address):
@@ -179,6 +182,7 @@ def main():
     for flag in ("local-cert", "peer-cert", "tls-cert", "tls-key"):
         parser.add_argument("--" + flag, required=True, type=Path)
     parser.add_argument("--allow-client", action="append", required=True, metavar="CIDR")
+    parser.add_argument("--allow-writes", action="store_true")
     args = parser.parse_args(sys.argv[2:])
     if os.geteuid() != 0 or not Path("/run/systemd/system").is_dir():
         raise InstallError("VIP installation requires root and systemd")

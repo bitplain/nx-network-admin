@@ -71,7 +71,7 @@ def authorize(rules, *, local):
     scope = rules.get("cluster")
     require(not local and os.environ.get("SSH_ORIGINAL_COMMAND") == "nx-network-agent-v1"
             and os.environ.get("SUDO_USER") == cluster_ha.RPC
-            and isinstance(scope, dict) and scope.get("allow_create") is True,
+            and isinstance(scope, dict) and (scope.get("allow_create") is True or scope.get("allow_adopt") is True),
             "Replica updates require the restricted cluster SSH identity")
     try:
         mode = cluster_ha.RECEIPT.lstat()
@@ -87,8 +87,11 @@ def authorize(rules, *, local):
         config = json.loads(cluster_ha.private_path(cluster_ha.ADMIN_CONFIG / "controller.json", size=64 << 10))
     except OSError:
         raise ValueError("The saved replica topology could not be verified") from None
-    require(isinstance(config, dict) and config.get("read_only") is True,
-            "A read-only HA replica is required")
+    adopted = receipt.get("adopt") is True
+    require(isinstance(config, dict) and
+            ((adopted and scope.get("allow_adopt") is True and config.get("read_only") is not True) or
+             (not adopted and scope.get("allow_create") is True and config.get("read_only") is True)),
+            "A read-only HA replica or an explicitly adopted writable VIP replica is required")
     pair, hosts = config.get("cluster"), config.get("hosts")
     require(isinstance(pair, dict) and isinstance(pair.get("hosts"), list)
             and len(pair["hosts"]) == 2 and pair["hosts"][0] != "standby" and pair["hosts"][1] == "standby"
@@ -96,6 +99,11 @@ def authorize(rules, *, local):
             and [(host.get("id"), host.get("transport")) for host in hosts]
             == [(pair["hosts"][0], "ssh"), ("standby", "local")] and hosts[0].get("user") == cluster_ha.RPC,
             "The saved replica topology could not be verified")
+    if adopted:
+        listen = config.get("listen", "").rsplit(":", 1)
+        require(len(listen) == 2 and isinstance(pair.get("vip"), str)
+                and config.get("vip_write_address") == f'{pair["vip"]}:{listen[1]}',
+                "The writable replica VIP does not match the saved topology")
 
 
 def decode_package(encoded):

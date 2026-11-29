@@ -45,15 +45,16 @@ type clusterConfig struct {
 }
 
 type settings struct {
-	Listen       string        `json:"listen"`
-	TLSCert      string        `json:"tls_cert"`
-	TLSKey       string        `json:"tls_key"`
-	Username     string        `json:"username"`
-	PasswordHash string        `json:"password_hash"`
-	StateDir     string        `json:"state_dir"`
-	ReadOnly     bool          `json:"read_only,omitempty"`
-	Hosts        []host        `json:"hosts"`
-	Cluster      clusterConfig `json:"cluster"`
+	Listen          string        `json:"listen"`
+	TLSCert         string        `json:"tls_cert"`
+	TLSKey          string        `json:"tls_key"`
+	Username        string        `json:"username"`
+	PasswordHash    string        `json:"password_hash"`
+	StateDir        string        `json:"state_dir"`
+	ReadOnly        bool          `json:"read_only,omitempty"`
+	VIPWriteAddress string        `json:"vip_write_address,omitempty"`
+	Hosts           []host        `json:"hosts"`
+	Cluster         clusterConfig `json:"cluster"`
 }
 
 func privateConfig(filename string) (settings, error) {
@@ -116,6 +117,13 @@ func (cfg settings) validate() error {
 		c.Hosts[0] == c.Hosts[1] || !interfaceName.MatchString(c.Interface)) {
 		return errors.New("cluster requires two distinct enrolled hosts and an interface")
 	}
+	if cfg.VIPWriteAddress != "" {
+		vip, vipErr := parseVIPAddress(cfg.VIPWriteAddress)
+		if vipErr != nil || len(c.Hosts) != 2 || vip.Addr().String() != c.VIP ||
+			int(vip.Port()) != number || vip.Addr() == ip || locals != 1 || cfg.ReadOnly {
+			return errors.New("writable VIP must identify the configured two-node cluster")
+		}
+	}
 	return nil
 }
 
@@ -124,6 +132,11 @@ type rpcFunc func(context.Context, host, string, map[string]any, any) error
 type agentFailure struct{ reason string }
 
 func (e agentFailure) Error() string { return e.reason }
+
+type uncertainAgentResult struct{ token string }
+
+func (e uncertainAgentResult) Error() string { return errRPC.Error() }
+func (e uncertainAgentResult) Unwrap() error { return errRPC }
 
 type boundedOutput struct {
 	bytes.Buffer
@@ -182,13 +195,17 @@ func callAgent(ctx context.Context, h host, op string, args map[string]any, dest
 	cmd.WaitDelay = 2 * time.Second
 	err = cmd.Run()
 	var reply struct {
-		OK        bool            `json:"ok"`
-		Uncertain bool            `json:"uncertain"`
-		Error     string          `json:"error"`
-		Result    json.RawMessage `json:"result"`
+		OK            bool            `json:"ok"`
+		Uncertain     bool            `json:"uncertain"`
+		Error         string          `json:"error"`
+		Result        json.RawMessage `json:"result"`
+		RecoveryToken string          `json:"recovery_token"`
 	}
-	if json.Unmarshal(output.Bytes(), &reply) != nil || reply.Uncertain || (err != nil && reply.OK) {
+	if json.Unmarshal(output.Bytes(), &reply) != nil || (err != nil && reply.OK) {
 		return errRPC
+	}
+	if reply.Uncertain {
+		return uncertainAgentResult{token: reply.RecoveryToken}
 	}
 	if !reply.OK {
 		if reply.Error != "" && len(reply.Error) <= 300 {

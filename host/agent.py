@@ -22,6 +22,8 @@ METHODS = {
     "wg.inventory": (set(), set()),
     "wg.peer.preview": ({"interface", "name", "public_key", "allowed_ips"}, set()),
     "wg.peer.apply": ({"interface", "name", "public_key", "allowed_ips", "revision"}, set()),
+    "wg.revoke.preview": ({"interface", "public_key"}, set()),
+    "wg.revoke.apply": ({"interface", "public_key", "revision"}, set()),
     "wg.interface.preview": ({"interface", "addresses", "port"}, set()),
     "wg.interface.apply": ({"interface", "addresses", "port", "revision"}, set()),
     "wg.rollback": ({"token"}, set()),
@@ -35,8 +37,8 @@ METHODS = {
     "mihomo.install.apply": ({"revision"}, set()),
     "mihomo.rules.preview": ({"provider", "rules"}, set()),
     "mihomo.rules.apply": ({"provider", "rules", "revision"}, set()),
-    "mihomo.subscription.preview": ({"action"}, {"name", "url", "route"}),
-    "mihomo.subscription.apply": ({"action", "revision"}, {"name", "url", "route"}),
+    "mihomo.subscription.preview": ({"action"}, {"name", "url", "route", "group", "exit"}),
+    "mihomo.subscription.apply": ({"action", "revision"}, {"name", "url", "route", "group", "exit"}),
     "mihomo.rollback": ({"token"}, set()),
     "mihomo.probe": ({"provider", "domain"}, set()),
     "observer.inventory": (set(), set()),
@@ -54,10 +56,15 @@ METHODS = {
     "cluster.mihomo.import": ({"token", "envelope"}, set()),
     "cluster.mihomo.rollback": ({"token"}, set()),
     "cluster.ha.install": ({"token", "vip", "primary", "standby", "port", "interface", "primary_leaf",
-                            "standby_leaf", "vip_cert", "vip_key", "peer_public"}, {"fakeip_token"}),
+                            "standby_leaf", "vip_cert", "vip_key", "peer_public"}, {"fakeip_token", "adopt"}),
     "cluster.ha.activate": ({"token"}, set()),
     "cluster.ha.rollback": ({"token"}, set()),
     "cluster.update.install": ({"version", "archive"}, set()),
+    "cluster.jobs.list": (set(), set()),
+    "cluster.jobs.get": ({"id"}, set()),
+    "cluster.jobs.begin": ({"row", "attempt"}, set()),
+    "cluster.jobs.save": ({"row", "attempt"}, set()),
+    "cluster.jobs.reconcile": ({"id", "verified", "note"}, set()),
 }
 
 
@@ -179,6 +186,9 @@ def execute(op, args, rules):
         cluster = rules.get("cluster", {})
         if not isinstance(cluster, dict):
             raise ValueError("invalid cluster host policy")
+        if op.startswith("cluster.jobs."):
+            from cluster_jobs import handle
+            return handle(op, args, rules)
         if op == "cluster.update.install":
             if (os.environ.get("SSH_ORIGINAL_COMMAND") != "nx-network-agent-v1"
                     or os.environ.get("SUDO_USER") != "nx-network-rpc"):
@@ -186,8 +196,9 @@ def execute(op, args, rules):
             from cluster_update import handle
             return handle(op, args, rules, local=False)
         writable = rules.get("writes_enabled") is True and cluster.get("allow_create") is True
-        if op not in ("cluster.inspect", "cluster.mihomo.inspect") and not writable:
-            raise ValueError("host policy does not permit creating a managed VIP")
+        adoption = op.startswith("cluster.ha.") and cluster.get("allow_adopt") is True
+        if op not in ("cluster.inspect", "cluster.mihomo.inspect") and not (writable or adoption):
+            raise ValueError("host policy does not permit configuring HA")
         local = (os.environ.get("SUDO_USER", "root") in ("root", "nx-network-admin")
                  and not os.environ.get("SSH_ORIGINAL_COMMAND"))
         if op.startswith("cluster.ha."):
@@ -234,6 +245,7 @@ def main():
     os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"
     os.environ["LC_ALL"] = "C"
     sys.path.insert(0, str(MODULES))
+    op = ""
     try:
         op, args = validate(sys.stdin.buffer.read(MAX_UPDATE_REQUEST + 1))
         rules = policy()
@@ -250,9 +262,18 @@ def main():
     except (ValueError, PermissionError) as exc:
         if isinstance(exc, json.JSONDecodeError):
             return {"ok": False, "error": "invalid JSON request or policy"}
-        return {"ok": False, "error": str(exc)[:300]}
-    except Exception:
-        return {"ok": False, "uncertain": True, "error": "host operation failed"}
+        outcome = {"ok": False, "error": str(exc)[:300]}
+        if getattr(exc, "uncertain", False) or (isinstance(exc, PermissionError)
+                and op.endswith((".apply", ".rollback"))):
+            outcome["uncertain"] = True
+            if getattr(exc, "recovery_token", None):
+                outcome["recovery_token"] = exc.recovery_token
+        return outcome
+    except Exception as exc:
+        outcome = {"ok": False, "uncertain": True, "error": "host operation failed"}
+        if getattr(exc, "recovery_token", None):
+            outcome["recovery_token"] = exc.recovery_token
+        return outcome
 
 
 if __name__ == "__main__":

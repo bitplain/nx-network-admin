@@ -235,27 +235,71 @@ func (c *controller) clusterPrimaryBackend(ctx context.Context, p clusterInput) 
 	return clusterAdminBackend{port: bind.Port(), leaf: leaf, host: key}, nil
 }
 
-const checkStandbyAdmin = `/bin/sh -c 'set -eu
-test ! -e /etc/nx-network-admin
-test ! -e /etc/nx-network-vip
-test ! -e /usr/local/sbin/nx-network-admin
-test ! -e /etc/systemd/system/nx-network-admin.service
-/usr/bin/uname -m
-'`
+const checkStandbyAdmin = `/usr/bin/python3 -c '
+import hashlib,json,platform,stat,sys
+from pathlib import Path
+base = Path("/etc/nx-network-admin")
+config = base / "controller.json"
+for path in (Path("/etc/nx-network-vip"), Path("/var/lib/nx-network-agent/cluster-ha.json")):
+    if path.exists() or path.is_symlink():
+        sys.exit(1)
+sites = (base, Path("/usr/local/sbin/nx-network-admin"), Path("/etc/systemd/system/nx-network-admin.service"))
+result = {"arch": platform.machine(), "revision": "", "certificate": ""}
+if any(path.exists() or path.is_symlink() for path in sites):
+    if sys.argv[1] != "adopt":
+        sys.exit(1)
+    def read(path, limit):
+        st = path.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022
+                or not 0 < st.st_size <= limit):
+            sys.exit(1)
+        return path.read_bytes()
+    raw = read(config, 65536)
+    data = json.loads(raw)
+    if data["listen"] != sys.argv[2] or data["state_dir"] != "/var/lib/nx-network-admin":
+        sys.exit(1)
+    cert = read(Path(data["tls_cert"]), 32768)
+    read(Path(data["tls_key"]), 32768)
+    result.update(revision=hashlib.sha256(raw + cert).hexdigest(),certificate=cert.decode("ascii"))
+print(json.dumps(result))
+' `
 
-func (c *controller) clusterAdminPreflight(ctx context.Context, p clusterInput, signer ssh.Signer) error {
-	if _, err := c.clusterPrimaryBackend(ctx, p); err != nil {
-		return err
-	}
-	raw, err := runEnrollmentSSH(ctx, p, signer, checkStandbyAdmin, nil)
+type clusterStandbyAdmin struct {
+	Arch        string `json:"arch"`
+	Revision    string `json:"revision"`
+	Certificate string `json:"certificate"`
+}
+
+func (c *controller) clusterAdminPreflight(ctx context.Context, p clusterInput, signer ssh.Signer) (clusterStandbyAdmin, error) {
+	var standby clusterStandbyAdmin
+	primary, err := c.clusterPrimaryBackend(ctx, p)
 	if err != nil {
-		return errors.New("Для второй админки нужен резерв без действующей установки Network Admin")
+		return standby, err
+	}
+	raw, err := runEnrollmentSSH(ctx, p, signer, checkStandbyAdmin+strings.Join([]string{
+		p.Mode, net.JoinHostPort(p.Address, strconv.Itoa(int(primary.port))),
+	}, " "), nil)
+	if err != nil || json.Unmarshal(raw, &standby) != nil {
+		return standby, errors.New("Проверьте конфигурацию резервной админки. При подключении готовой пары она должна слушать реальный IPv4 на том же порту")
 	}
 	expected := map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[runtime.GOARCH]
-	if expected == "" || strings.TrimSpace(string(raw)) != expected {
-		return errors.New("Для автоматического развёртывания двух админок архитектуры узлов должны совпадать")
+	if expected == "" || standby.Arch != expected {
+		return standby, errors.New("Для автоматического развёртывания двух админок архитектуры узлов должны совпадать")
 	}
-	return nil
+	if standby.Revision != "" {
+		block, _ := pem.Decode([]byte(standby.Certificate))
+		if block == nil || block.Type != "CERTIFICATE" {
+			return standby, errors.New("Некорректный сертификат резервной админки")
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return standby, errors.New("Некорректный сертификат резервной админки")
+		}
+		if _, err := vipPinnedTLS(cert, p.Address); err != nil {
+			return standby, errors.New("Сертификат резервной админки должен действовать для её реального IPv4")
+		}
+	}
+	return standby, nil
 }
 
 func clusterCertificate(address string) (certPEM, privatePEM []byte, fingerprint string, err error) {
@@ -289,28 +333,31 @@ func clusterCertificate(address string) (certPEM, privatePEM []byte, fingerprint
 }
 
 type clusterAdminReplica struct {
-	Token        string `json:"token"`
-	VIP          string `json:"vip"`
-	Primary      string `json:"primary"`
-	Standby      string `json:"standby"`
-	Port         uint16 `json:"port"`
-	PrimaryPort  int    `json:"primary_ssh_port"`
-	Interface    string `json:"interface"`
-	PrimaryID    string `json:"primary_id"`
-	PrimaryLabel string `json:"primary_label"`
-	StandbyLabel string `json:"standby_label"`
-	Username     string `json:"username"`
-	PasswordHash string `json:"password_hash"`
-	PrimaryHost  string `json:"primary_host_key"`
-	PeerKey      string `json:"peer_key"`
-	PrimaryLeaf  string `json:"primary_leaf"`
-	StandbyLeaf  string `json:"standby_leaf"`
-	StandbyKey   string `json:"standby_key"`
-	VIPCert      string `json:"vip_cert"`
-	VIPKey       string `json:"vip_key"`
-	BinaryDigest string `json:"binary_digest"`
-	FakeIPToken  string `json:"fakeip_token,omitempty"`
-	MihomoDigest string `json:"mihomo_digest,omitempty"`
+	Token           string `json:"token"`
+	VIP             string `json:"vip"`
+	Primary         string `json:"primary"`
+	Standby         string `json:"standby"`
+	Port            uint16 `json:"port"`
+	PrimaryPort     int    `json:"primary_ssh_port"`
+	Interface       string `json:"interface"`
+	PrimaryID       string `json:"primary_id"`
+	PrimaryLabel    string `json:"primary_label"`
+	StandbyLabel    string `json:"standby_label"`
+	Username        string `json:"username"`
+	PasswordHash    string `json:"password_hash"`
+	PrimaryHost     string `json:"primary_host_key"`
+	PeerKey         string `json:"peer_key"`
+	PrimaryLeaf     string `json:"primary_leaf"`
+	StandbyLeaf     string `json:"standby_leaf"`
+	StandbyKey      string `json:"standby_key"`
+	VIPCert         string `json:"vip_cert"`
+	VIPKey          string `json:"vip_key"`
+	BinaryDigest    string `json:"binary_digest"`
+	FakeIPToken     string `json:"fakeip_token,omitempty"`
+	MihomoDigest    string `json:"mihomo_digest,omitempty"`
+	Adopt           bool   `json:"adopt,omitempty"`
+	StandbyRevision string `json:"standby_revision,omitempty"`
+	PrimaryPublic   string `json:"primary_public,omitempty"`
 }
 
 const runReplicaInstall = `/bin/sh -c 'set -eu
@@ -320,7 +367,10 @@ trap "rm -rf -- $dir" EXIT
 trap "exit 1" HUP INT TERM
 cd "$dir"
 tar --no-same-owner --no-same-permissions -xf -
-/usr/bin/python3 /usr/local/lib/nx-network-agent/cluster_ha.py "$dir"
+mkdir trusted
+tar --no-same-owner --no-same-permissions -xzf bundle.tar.gz -C trusted
+(cd trusted && sha256sum -c --status SHA256SUMS)
+/usr/bin/python3 -E -s -B "$dir/trusted/host/cluster_ha.py" "$dir"
 '`
 
 func installAdminReplica(ctx context.Context, p clusterInput, signer ssh.Signer, cfg clusterAdminReplica, binary, bundle, kernel []byte) error {
@@ -373,7 +423,7 @@ func (c *controller) installClusterAdmin(ctx context.Context, plan *clusterDraft
 	}
 	var kernel []byte
 	var cacheToken, kernelDigest string
-	if plan.Gateway.DNSMode == "fake-ip" {
+	if plan.Gateway.DNSMode == "fake-ip" || p.SyncFakeIP {
 		kernel, err = clusterFakeIPPackage()
 		if err != nil {
 			return "", err
@@ -387,9 +437,27 @@ func (c *controller) installClusterAdmin(ctx context.Context, plan *clusterDraft
 		cacheToken = hex.EncodeToString(secret[:])
 		clear(secret[:])
 	}
-	standbyCert, standbyKey, _, err := clusterCertificate(p.Address)
-	if err != nil {
-		return "", err
+	var standbyCert, standbyKey []byte
+	var primaryPublic string
+	if p.Mode == "adopt" {
+		standbyAdmin, err := c.clusterAdminPreflight(ctx, p, plan.Signer)
+		if err != nil {
+			return "", err
+		}
+		if standbyAdmin.Revision != plan.StandbyRevision {
+			return "", errors.New("Конфигурация резервной админки изменилась после предпросмотра")
+		}
+		_, primaryPublic, err = createStandbyIdentity(c.cfg.StateDir, p)
+		if err != nil {
+			return "", err
+		}
+		standbyCert = []byte(standbyAdmin.Certificate)
+	}
+	if len(standbyCert) == 0 {
+		standbyCert, standbyKey, _, err = clusterCertificate(p.Address)
+		if err != nil {
+			return "", err
+		}
 	}
 	defer clear(standbyKey)
 	vipCert, vipKey, fingerprint, err := clusterCertificate(p.VIP)
@@ -430,6 +498,7 @@ func (c *controller) installClusterAdmin(ctx context.Context, plan *clusterDraft
 		PrimaryLeaf: string(primary.leaf), StandbyLeaf: string(standbyCert), StandbyKey: string(standbyKey),
 		VIPCert: string(vipCert), VIPKey: string(vipKey), BinaryDigest: hex.EncodeToString(signed[:]),
 		FakeIPToken: cacheToken, MihomoDigest: kernelDigest,
+		Adopt: p.Mode == "adopt", StandbyRevision: plan.StandbyRevision, PrimaryPublic: primaryPublic,
 	}, binary, bundle, kernel); err != nil {
 		return "", fmt.Errorf("Установка аддона на резерве: %w", err)
 	}
@@ -448,6 +517,9 @@ func (c *controller) installClusterAdmin(ctx context.Context, plan *clusterDraft
 	}
 	if cacheToken != "" {
 		primaryArgs["fakeip_token"] = cacheToken
+	}
+	if p.Mode == "adopt" {
+		primaryArgs["adopt"] = true
 	}
 	if err := c.rpc(ctx, targets[0], "cluster.ha.install", primaryArgs, &result); err != nil {
 		return "", fmt.Errorf("Подключение общего HTTPS-адреса: %w", err)

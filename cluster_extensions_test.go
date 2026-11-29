@@ -99,15 +99,19 @@ func TestClusterMihomoReceiptIsSavedBeforeEncryptedTransfer(t *testing.T) {
 	}
 }
 
-func TestClusterCannotCopyOrInstallAdminDuringAdoption(t *testing.T) {
+func TestClusterAdoptionGatesManagedCopyAndFakeIP(t *testing.T) {
 	input := testClusterInput(t, "adopt")
 	input.CopyMihomo = true
 	if input.validate() == nil {
 		t.Fatal("adopted live node accepted Mihomo transfer")
 	}
 	input.CopyMihomo, input.AdminVIP = false, true
+	if err := input.validate(); err != nil {
+		t.Fatalf("adopted live node rejected explicit dual admin install: %v", err)
+	}
+	input.AdminVIP, input.SyncFakeIP = false, true
 	if input.validate() == nil {
-		t.Fatal("adopted live node accepted dual admin install")
+		t.Fatal("adoption accepted Fake-IP synchronization without dual admin")
 	}
 }
 

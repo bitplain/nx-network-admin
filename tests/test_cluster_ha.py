@@ -74,6 +74,68 @@ class ClusterHATest(unittest.TestCase):
                 self.assertFalse(marker.exists())
                 self.assertEqual(reload_profile.call_count, 2)
 
+    def test_existing_cluster_preserves_mihomo_policy_and_scopes_wireguard(self):
+        original = {
+            "writes_enabled": False, "wg": {"interfaces": ["wg0", "wg-special"]},
+            "mihomo": {"allow_install": False, "controller": {"address": "127.0.0.1:9090"},
+                       "providers": {"existing": {"path": "/etc/mihomo/rules/existing.yaml"}},
+                       "subscription_groups": ["PROXY"]},
+        }
+        pair = SimpleNamespace(interface="wg0", vip="192.168.123.10")
+        with (patch.object(cluster_ha, "exists", return_value=True),
+              patch.object(cluster_ha, "private_path", return_value=json.dumps(original).encode())):
+            result = cluster_ha.adopted_policy(pair)
+            self.assertEqual(result["wg"]["interfaces"], ["wg0"])
+            self.assertEqual(result["wg"]["cluster_vip"], pair.vip)
+            self.assertFalse(result["wg"]["allow_new_interfaces"])
+            self.assertEqual(result["mihomo"], original["mihomo"])
+            self.assertEqual(result["write_scopes"], ["wireguard", "mihomo"])
+            pair.interface = "wg-other"
+            with self.assertRaisesRegex(ValueError, "does not authorize"):
+                cluster_ha.adopted_policy(pair)
+
+    def test_existing_fake_ip_activates_via_dropin_and_rolls_back_original_argv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config = root / "existing.yml"
+            config.write_bytes(b"routing options remain untouched")
+            kernel = root / "mihomo-ha"
+            kernel.write_bytes(b"\x7fELF staged signed kernel")
+            backup = root / "backup"
+            dropin = root / "mihomo.service.d" / "95-nx-network-admin-fakeip.conf"
+            program = root / "active"
+            program.mkdir()
+            (program / "exe").symlink_to(kernel)
+            policy = root / "policy.json"
+            policy.write_bytes(b'{"mihomo":{}}')
+            receipt = {"fakeip_kernel": hashlib.sha256(kernel.read_bytes()).hexdigest()}
+            host = SimpleNamespace(config=config, home=root, controller={})
+            argv = ["-d", str(root), "-f", str(config)]
+            real_lstat = Path.lstat
+
+            def test_lstat(path):
+                found = real_lstat(path)
+                return SimpleNamespace(st_mode=found.st_mode, st_uid=0) if path == dropin.parent else found
+
+            with (patch.object(Path, "lstat", test_lstat),
+                  patch.multiple(cluster_ha, FAKEIP_KERNEL=kernel, FAKEIP_BACKUP=backup,
+                                 HOST_POLICY=policy, ADOPT_FAKEIP_UNIT=dropin),
+                  patch.object(cluster_ha, "private_path", side_effect=lambda p, **kw: p.read_bytes()),
+                  patch.object(cluster_ha, "write", side_effect=lambda p, data, *_: p.write_bytes(data)),
+                  patch.object(cluster_ha, "adopt_mihomo_argv", return_value=(host, argv)),
+                  patch.object(cluster_ha, "running_mihomo", return_value=program),
+                  patch.object(cluster_ha, "checked") as system,
+                  patch.object(mihomo, "_validate_config") as validate,
+                  patch.object(mihomo, "_controller_request", return_value={"version": mihomo.RELEASE})):
+                self.assertEqual(cluster_ha.activate_adopted_fakeip(receipt), {"activated": True})
+                self.assertIn("ExecStart=\nExecStart=" + str(kernel) + " " + " ".join(argv), dropin.read_text())
+                validate.assert_called_once_with(kernel, config, root)
+                self.assertEqual(config.read_bytes(), b"routing options remain untouched")
+                cluster_ha.restore_adopted_fakeip()
+                self.assertFalse(dropin.exists())
+                self.assertEqual(config.read_bytes(), b"routing options remain untouched")
+                self.assertEqual(system.call_count, 4)
+
     def test_reciprocal_ssh_paths_keep_group_traverse_under_private_umask(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

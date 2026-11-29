@@ -25,6 +25,7 @@ import (
 
 const (
 	vipBackendHeader = "X-NX-HA-Backend"
+	vipOriginHeader  = "X-NX-HA-VIP"
 	vipTLSFileLimit  = 64 << 10
 	vipProbeTimeout  = 1500 * time.Millisecond
 )
@@ -40,6 +41,7 @@ type vipGatewayConfig struct {
 	TLSKey         string             `json:"tls_key"`
 	Backends       []vipBackendConfig `json:"backends"`
 	AllowedClients []netip.Prefix     `json:"allowed_clients"`
+	AllowWrites    bool               `json:"allow_writes,omitempty"`
 }
 
 var vipClientNetworks = []netip.Prefix{
@@ -149,6 +151,7 @@ type vipBackend struct {
 	address   string
 	role      string
 	transport http.RoundTripper
+	write     http.RoundTripper
 }
 
 func vipPinnedTLS(cert *x509.Certificate, expectedIP string) (*tls.Config, error) {
@@ -190,8 +193,12 @@ func loadVIPBackend(config vipBackendConfig, role string) (vipBackend, error) {
 	if err != nil {
 		return vipBackend{}, fmt.Errorf("%s backend: %w", role, err)
 	}
+	dialer := &net.Dialer{Timeout: time.Second, KeepAlive: 30 * time.Second}
+	if role == "local" {
+		dialer.LocalAddr = &net.TCPAddr{IP: net.ParseIP(address)}
+	}
 	transport := &http.Transport{
-		DialContext:            (&net.Dialer{Timeout: time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		DialContext:            dialer.DialContext,
 		TLSClientConfig:        pinned,
 		ForceAttemptHTTP2:      true,
 		TLSHandshakeTimeout:    vipProbeTimeout,
@@ -200,13 +207,19 @@ func loadVIPBackend(config vipBackendConfig, role string) (vipBackend, error) {
 		MaxIdleConnsPerHost:    8,
 		IdleConnTimeout:        30 * time.Second,
 	}
-	return vipBackend{address: config.Address, role: role, transport: transport}, nil
+	write := transport.Clone()
+	write.ResponseHeaderTimeout = 9 * time.Minute
+	return vipBackend{address: config.Address, role: role, transport: transport, write: write}, nil
 }
 
-func (b vipBackend) readOnly(ctx context.Context) bool {
+func (b vipBackend) ready(ctx context.Context, writable bool) bool {
 	ctx, cancel := context.WithTimeout(ctx, vipProbeTimeout)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+b.address+"/ha/health", nil)
+	path := "/ha/health"
+	if writable {
+		path = "/ha/ready"
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+b.address+path, nil)
 	if err != nil {
 		return false
 	}
@@ -218,28 +231,59 @@ func (b vipBackend) readOnly(ctx context.Context) bool {
 	return resp.StatusCode == http.StatusNoContent
 }
 
-type vipFailoverTransport struct{ backends [2]vipBackend }
+type vipFailoverTransport struct {
+	backends [2]vipBackend
+	writable bool
+}
 
 func (p vipFailoverTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	for _, backend := range p.backends {
-		if !backend.readOnly(r.Context()) {
+	for index, backend := range p.backends {
+		if r.Method == http.MethodPost && index != 0 {
+			break
+		}
+		if !backend.ready(r.Context(), p.writable) {
 			continue
 		}
 		target := r.Clone(r.Context())
 		target.URL.Scheme, target.URL.Host = "https", backend.address
 		target.Host = backend.address
-		response, err := backend.transport.RoundTrip(target)
+		transport := backend.transport
+		if r.Method == http.MethodPost {
+			target.Header.Del("Idempotency-Key")
+			target.Header.Del("X-Idempotency-Key")
+			if backend.write != nil {
+				transport = backend.write
+			}
+		}
+		response, err := transport.RoundTrip(target)
 		if err != nil {
 			continue
 		}
-		if response.StatusCode >= 500 {
+		if response.StatusCode >= 500 && r.Method != http.MethodPost {
 			_ = response.Body.Close()
 			continue
 		}
 		response.Header.Set(vipBackendHeader, backend.role)
 		return response, nil
 	}
-	return nil, errors.New("no healthy read-only backend")
+	return nil, errors.New("no healthy backend")
+}
+
+func vipWriteRoute(path string) bool {
+	if path == "/api/plans" || path == "/api/probe" {
+		return true
+	}
+	for _, route := range [][2]string{{"/api/plans/", "/apply"}, {"/api/jobs/", "/rollback"}} {
+		id, ok := strings.CutPrefix(path, route[0])
+		if !ok {
+			continue
+		}
+		id, ok = strings.CutSuffix(id, route[1])
+		if ok && len(id) == 26 && strings.Trim(id, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") == "" {
+			return true
+		}
+	}
+	return false
 }
 
 func vipRoute(path string) bool {
@@ -271,11 +315,15 @@ func vipClientAllowed(addr string, allowed []netip.Prefix) bool {
 
 func vipGatewayHandler(config vipGatewayConfig, backends [2]vipBackend) http.Handler {
 	proxy := &httputil.ReverseProxy{
-		Transport: vipFailoverTransport{backends: backends},
+		Transport: vipFailoverTransport{backends: backends, writable: config.AllowWrites},
 		Rewrite: func(p *httputil.ProxyRequest) {
 			// Only the listener can determine the client address. Forwarding headers
 			// are stripped by ReverseProxy and are not populated here.
 			p.Out.Header.Del(vipBackendHeader)
+			p.Out.Header.Del(vipOriginHeader)
+			if config.AllowWrites {
+				p.Out.Header.Set(vipOriginHeader, config.Listen)
+			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			replyError(w, http.StatusServiceUnavailable, errors.New("Админка временно недоступна на обеих APU"))
@@ -286,18 +334,31 @@ func vipGatewayHandler(config vipGatewayConfig, backends [2]vipBackend) http.Han
 			replyError(w, http.StatusForbidden, errors.New("Админка доступна из разрешённой приватной сети"))
 			return
 		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		write := config.AllowWrites && r.Method == http.MethodPost
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !write {
 			w.Header().Set("Allow", "GET, HEAD")
 			replyError(w, http.StatusMethodNotAllowed, errors.New("Админка работает в режиме чтения"))
 			return
 		}
-		if r.URL.IsAbs() || r.URL.EscapedPath() != r.URL.Path || !vipRoute(r.URL.Path) {
+		if r.URL.IsAbs() || r.URL.EscapedPath() != r.URL.Path ||
+			(write && !vipWriteRoute(r.URL.Path)) || (!write && !vipRoute(r.URL.Path)) {
 			http.NotFound(w, r)
 			return
 		}
-		if (r.Body != nil && r.Body != http.NoBody) || r.Header.Get("Upgrade") != "" {
+		if r.Header.Get("Upgrade") != "" || (!write && r.Body != nil && r.Body != http.NoBody) {
 			replyError(w, http.StatusBadRequest, errors.New("Ожидался запрос чтения без тела"))
 			return
+		}
+		if write {
+			origin := r.Header.Get("Origin")
+			if r.Header.Get("X-NX-Network-Admin") != "1" || (origin != "" && origin != "https://"+config.Listen) {
+				replyError(w, http.StatusForbidden, errors.New("Запрос должен исходить из админки VIP"))
+				return
+			}
+			if r.Body == nil {
+				r.Body = http.NoBody
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 65536)
 		}
 		proxy.ServeHTTP(w, r)
 	}))
@@ -337,7 +398,7 @@ func runVIPGateway(configPath string, check bool) error {
 		},
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      60 * time.Second,
+		WriteTimeout:      9 * time.Minute,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}

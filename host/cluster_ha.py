@@ -1,4 +1,4 @@
-"""Provision the read-only HTTPS entry and the reserve's controller."""
+"""Provision the cluster HTTPS entry, controller replicas and local Fake-IP broker."""
 
 import base64
 import grp
@@ -20,8 +20,9 @@ import tempfile
 import time
 
 if __package__:
-    from . import cluster, mihomo
+    from . import adopt, cluster, mihomo
 else:
+    import adopt
     import cluster
     import mihomo
 
@@ -40,6 +41,8 @@ FAKEIP_DB = Path("/var/lib/nx-network-fakeip")
 FAKEIP_KERNEL = BUNDLE.with_name("mihomo-ha")
 FAKEIP_BROKER = Path("/usr/local/lib/nx-network-agent/fakeip-broker")
 FAKEIP_BACKUP = FAKEIP_CONFIG / "before"
+ADOPT_BACKUP = ROOT / "adoption-before"
+ADOPT_FAKEIP_UNIT = Path("/etc/systemd/system/mihomo.service.d/95-nx-network-admin-fakeip.conf")
 FAKEIP_PORT = 19445
 FAKEIP_UNIT = mihomo.FAKEIP_UNIT
 FAKEIP_GROUP = mihomo.FAKEIP_GROUP
@@ -93,14 +96,22 @@ def private_path(path, *, size=128 << 10):
     return raw
 
 
-def write(path, raw, mode, group=0, uid=0):
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".nx-ha-") as out:
-        out.write(raw)
-        out.flush()
-        os.fchown(out.fileno(), uid, group)
-        os.fchmod(out.fileno(), mode)
-        os.fsync(out.fileno())
-        os.link(out.name, path, follow_symlinks=False)
+def write(path, raw, mode, group=0, uid=0, *, replace=False):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".nx-ha-", delete=False) as out:
+        stage = Path(out.name)
+    try:
+        with stage.open("wb") as out:
+            out.write(raw)
+            out.flush()
+            os.fchown(out.fileno(), uid, group)
+            os.fchmod(out.fileno(), mode)
+            os.fsync(out.fileno())
+        if replace:
+            os.replace(stage, path)
+        else:
+            os.link(stage, path, follow_symlinks=False)
+    finally:
+        stage.unlink(missing_ok=True)
 
 
 def exists(path):
@@ -174,8 +185,13 @@ def trusted_bundle(source, destination, *, replica=False, fakeip=False):
 def preflight(args, *, replica=False):
     fields = REPLICA_FIELDS if replica else COMMON_FIELDS | {"peer_public"}
     fakeip_fields = {"fakeip_token", "mihomo_digest"} if replica else {"fakeip_token"}
-    require(set(args) in (fields, fields | fakeip_fields),
-            "Invalid HA installation arguments")
+    if args.get("adopt") is True:
+        fields.add("adopt")
+        if replica:
+            fields.add("primary_public")
+            if "standby_revision" in args:
+                fields.add("standby_revision")
+    require(set(args) in (fields, fields | fakeip_fields), "Invalid HA installation arguments")
     if "fakeip_token" in args:
         require(isinstance(args["fakeip_token"], str) and HEX.fullmatch(args["fakeip_token"]),
                 "Invalid Fake-IP peer token")
@@ -202,8 +218,11 @@ def preflight(args, *, replica=False):
     return pair, prefixes[0], files
 
 
-def begin(args, *, replica, public_key="", policy=None, kernel_digest=None):
+def begin(args, *, replica, public_key="", policy=None, kernel_digest=None, kernel_created=False):
     state = {"token": args["token"], "replica": replica, "public_key": public_key}
+    if args.get("adopt") is True:
+        state["adopt"] = True
+        state["kernel_created"] = kernel_created
     if kernel_digest:
         state["fakeip_kernel"] = kernel_digest
     if policy is not None:
@@ -213,7 +232,7 @@ def begin(args, *, replica, public_key="", policy=None, kernel_digest=None):
     write(RECEIPT, json.dumps(state).encode() + b"\n", 0o600)
 
 
-def configure_gateway(source, pair, network, files, port, *, replica):
+def configure_gateway(source, pair, network, files, port, *, replica, allow_writes=False):
     for name, data in files.items():
         write(source / name, data, 0o600)
     local_leaf, peer_leaf = ("standby_leaf", "primary_leaf") if replica else ("primary_leaf", "standby_leaf")
@@ -221,7 +240,8 @@ def configure_gateway(source, pair, network, files, port, *, replica):
             "--listen", f"{pair.vip}:{port}", "--local", f"{pair.address}:{port}",
             "--local-cert", str(source / local_leaf), "--peer", f"{pair.peer_address}:{port}",
             "--peer-cert", str(source / peer_leaf), "--tls-cert", str(source / "vip_cert"),
-            "--tls-key", str(source / "vip_key"), "--allow-client", str(network), timeout=75)
+            "--tls-key", str(source / "vip_key"), "--allow-client", str(network),
+            *(("--allow-writes",) if allow_writes else ()), timeout=75)
 
 
 def fakeip_kernel(path):
@@ -280,6 +300,8 @@ def activate_fakeip(token):
     require(not exists(FAKEIP_BACKUP) and not exists(mihomo.FAKEIP_MARKER),
             "Managed Fake-IP activation is already present")
     checked("systemctl", "is-active", "--quiet", FAKEIP_UNIT)
+    if receipt.get("adopt") is True:
+        return activate_adopted_fakeip(receipt)
     gateway = mihomo._gateway_state()
     dns = gateway.get("dns") if gateway is not None else None
     require(isinstance(dns, dict) and dns.get("mode") == "fake-ip",
@@ -311,6 +333,8 @@ def activate_fakeip(token):
 
 
 def restore_fakeip(receipt):
+    if receipt.get("adopt") is True:
+        restore_adopted_fakeip()
     if exists(FAKEIP_BACKUP / "ready"):
         owner_path = mihomo.STATE_DIR / "installation.json"
         owner_raw = private_path(FAKEIP_BACKUP / "installation.json")
@@ -343,13 +367,13 @@ def restore_fakeip(receipt):
         FAKEIP_BROKER.unlink()
     remove_dir(FAKEIP_CONFIG)
     remove_dir(FAKEIP_DB)
-    if receipt["replica"] and exists(FAKEIP_KERNEL):
+    if receipt["replica"] and (not receipt.get("adopt") or receipt.get("kernel_created")) and exists(FAKEIP_KERNEL):
         require(hashlib.sha256(fakeip_kernel(FAKEIP_KERNEL)).hexdigest() == receipt["fakeip_kernel"],
                 "The staged kernel changed during Fake-IP setup")
         FAKEIP_KERNEL.unlink()
 
 
-def reciprocal_access(public_key, peer):
+def reciprocal_access(public_key, peer, *, replace=False):
     try:
         account = pwd.getpwnam(RPC)
     except KeyError:
@@ -377,17 +401,198 @@ def reciprocal_access(public_key, peer):
         checked("visudo", "-cf", "-", data=RPC_RULE)
         write(RPC_SUDO, RPC_RULE, 0o440)
     auth = f'from="{peer}",restrict,command="/usr/bin/sudo -n /usr/local/sbin/nx-network-agent" {public_key}\n'
-    write(RPC_AUTH, auth.encode("ascii"), 0o640, account.pw_gid)
+    if replace:
+        write(RPC_AUTH, auth.encode("ascii"), 0o640, account.pw_gid, replace=True)
+    else:
+        write(RPC_AUTH, auth.encode("ascii"), 0o640, account.pw_gid)
+
+
+def running_mihomo():
+    fields = dict(line.split("=", 1) for line in checked(
+        "systemctl", "show", "--property=LoadState,ActiveState,NeedDaemonReload,MainPID",
+        "mihomo.service").decode().splitlines())
+    pid = int(fields.get("MainPID") or 0)
+    require(fields.get("LoadState") == "loaded" and fields.get("NeedDaemonReload") == "no"
+            and fields.get("ActiveState") == "active" and pid > 1,
+            "Mihomo must be active with a loaded systemd configuration")
+    return Path(f"/proc/{pid}")
+
+
+def snapshot_adoption(paths, *, fresh_replica=False):
+    require(not exists(ADOPT_BACKUP), "A previous HA adoption backup requires review")
+    ADOPT_BACKUP.mkdir(mode=0o700)
+    rows = []
+    try:
+        for index, path in enumerate(sorted(set(paths))):
+            row = {"path": str(path)}
+            if exists(path):
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    require(stat.S_ISREG(info.st_mode) and not info.st_mode & 0o022
+                            and 0 <= info.st_size <= 62 << 20, "Untrusted existing HA adoption file")
+                    raw = stream.read((62 << 20) + 1)
+                    require(len(raw) == info.st_size, "The existing HA adoption file changed while being read")
+                name = str(index)
+                write(ADOPT_BACKUP / name, raw, 0o600)
+                row.update(name=name, mode=stat.S_IMODE(info.st_mode), gid=info.st_gid,
+                           uid=info.st_uid, digest=hashlib.sha256(raw).hexdigest())
+            rows.append(row)
+        def status(action):
+            return subprocess.run(("systemctl", action, "--quiet", BACKEND_UNIT), env=SAFE_ENV, check=False,
+                                  stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10).returncode == 0
+        receipt = {"active": status("is-active"), "enabled": status("is-enabled"),
+                   "fresh_replica": fresh_replica, "files": rows}
+        write(ADOPT_BACKUP / "files.json", json.dumps(receipt).encode(), 0o600)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        shutil.rmtree(ADOPT_BACKUP)
+        raise
+
+
+def restore_adoption(*, replica):
+    before = json.loads(private_path(ADOPT_BACKUP / "files.json"))
+    # Load and validate every saved file before replacing any live state.
+    saved = []
+    for row in before["files"]:
+        path = Path(row["path"])
+        raw = None
+        if "name" in row:
+            backup = ADOPT_BACKUP / row["name"]
+            raw = backup.read_bytes()
+            require(hashlib.sha256(raw).hexdigest() == row["digest"], "The adoption rollback backup changed")
+        saved.append((path, raw, row))
+    for path, raw, row in saved:
+        if raw is None:
+            path.unlink(missing_ok=True)
+        else:
+            write(path, raw, row["mode"], row["gid"], row["uid"], replace=True)
+    if before["fresh_replica"]:
+        remove_dir(ADMIN_CONFIG)
+        remove_dir(ADMIN_STATE)
+    checked("systemctl", "daemon-reload")
+    if replica:
+        if before["enabled"]:
+            checked("systemctl", "enable", BACKEND_UNIT)
+        if before["active"]:
+            checked("systemctl", "restart", BACKEND_UNIT)
+    remove_dir(ADOPT_BACKUP)
+
+
+def adopted_policy(pair, *, discover=False):
+    if exists(HOST_POLICY):
+        before = private_path(HOST_POLICY, size=64 << 10)
+        policy = json.loads(before)
+    elif discover:
+        binary = (running_mihomo() / "exe").resolve(strict=True)
+        require(binary in (Path("/usr/bin/mihomo"), mihomo.MANAGED_BINARY),
+                "Adopted Mihomo needs a known binary path or an existing host policy")
+        policy = adopt.policy_for(mihomo.MANAGED_CONFIG, Path("/etc/mihomo/controller-secret"),
+                                  binary, wg0=pair.interface == "wg0")
+    else:
+        raise ValueError("The existing cluster needs an explicit local host policy")
+
+    wg = policy.setdefault("wg", {})
+    require(not wg.get("cluster_vip") or wg["cluster_vip"] == pair.vip,
+            "The existing WireGuard policy references another VIP")
+    require(not wg.get("interfaces") or pair.interface in wg["interfaces"],
+            "The existing host policy does not authorize the selected WireGuard interface")
+    wg.update(interfaces=[pair.interface], cluster_vip=pair.vip, allow_new_interfaces=False)
+    wg["allow_gateway"] = False
+    item = policy.get("mihomo")
+    require(isinstance(item, dict) and item.get("allow_install") is not True and "controller" in item,
+            "The existing Mihomo must have an authenticated host policy")
+    item["allow_install"] = False
+    policy["writes_enabled"], policy["write_scopes"] = True, ["wireguard", "mihomo"]
+    policy["cluster"] = {"allow_adopt": True}
+    policy["bootstrap"] = {"allow_setup": False}
+    return policy
+
+
+def adopt_mihomo_argv(policy):
+    host = mihomo._Host(policy)
+    require(not host.managed, "This migration requires independently managed Mihomo")
+    config, _ = mihomo._read(host.config)
+    dns = mihomo._yaml_object(config).get("dns") or {}
+    require(dns.get("enable") is True and dns.get("enhanced-mode") == "fake-ip"
+            and ipaddress.ip_network(dns["fake-ip-range"], strict=False) == ipaddress.ip_network("198.18.0.0/16"),
+            "Existing Fake-IP must use the supported 198.18.0.0/16 pool")
+    process = running_mihomo()
+    argv = (process / "cmdline").read_bytes().decode("ascii").rstrip("\0").split("\0")
+    binary = (process / "exe").resolve(strict=True)
+    require(binary == host.binary and argv[0] == str(binary)
+            and mihomo._version(binary) == mihomo.RELEASE, "Existing Mihomo must use the pinned version and real binary")
+    supported = [["-d", str(host.home), "-f", str(host.config)], ["-f", str(host.config), "-d", str(host.home)]]
+    if host.home / "config.yaml" == host.config:
+        supported.append(["-d", str(host.home)])
+    require(argv[1:] in supported and all(re.fullmatch(r"/[A-Za-z0-9_./-]+", str(p)) for p in
+                                           (FAKEIP_KERNEL, host.home, host.config)),
+            "Existing Mihomo uses unsupported systemd arguments")
+    host.require_controller()
+    response = mihomo._controller_request(host.controller, "GET", "/version")
+    require(response.get("version") == mihomo.RELEASE, "Existing authenticated Mihomo API is unavailable")
+    return host, argv[1:]
+
+
+def activate_adopted_fakeip(receipt):
+    require(not exists(ADOPT_FAKEIP_UNIT), "An existing Fake-IP systemd drop-in must be preserved")
+    kernel = fakeip_kernel(FAKEIP_KERNEL)
+    require(hashlib.sha256(kernel).hexdigest() == receipt["fakeip_kernel"],
+            "The prepared Fake-IP kernel changed")
+    rules = json.loads(private_path(HOST_POLICY, size=64 << 10))["mihomo"]
+    host, argv = adopt_mihomo_argv(rules)
+    mihomo._validate_config(FAKEIP_KERNEL, host.config, host.home)
+    ADOPT_FAKEIP_UNIT.parent.mkdir(mode=0o755, exist_ok=True)
+    parent = ADOPT_FAKEIP_UNIT.parent.lstat()
+    require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == 0 and not parent.st_mode & 0o022,
+            "Unsafe Mihomo systemd drop-in directory")
+    unit = ("[Unit]\nWants=" + FAKEIP_UNIT + "\nAfter=" + FAKEIP_UNIT + "\n\n[Service]\n"
+            "Environment=NX_FAKEIP_SOCKET=" + mihomo.FAKEIP_SOCKET + "\n"
+            "SupplementaryGroups=" + FAKEIP_GROUP + "\n"
+            "ExecStart=\nExecStart=" + str(FAKEIP_KERNEL) + " " + " ".join(argv) + "\n").encode()
+    FAKEIP_BACKUP.mkdir(mode=0o700)
+    write(FAKEIP_BACKUP / "adopted-unit", unit, 0o600)
+    write(ADOPT_FAKEIP_UNIT, unit, 0o644)
+    try:
+        checked("systemctl", "daemon-reload")
+        checked("systemctl", "restart", "mihomo.service", timeout=45)
+        for _ in range(20):
+            try:
+                process = running_mihomo()
+                if (process / "exe").resolve(strict=True) == FAKEIP_KERNEL and (
+                    mihomo._controller_request(host.controller, "GET", "/version").get("version") == mihomo.RELEASE
+                ):
+                    return {"activated": True}
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.25)
+        raise ValueError("Mihomo did not confirm the signed Fake-IP kernel")
+    except (OSError, ValueError):
+        restore_adopted_fakeip()
+        raise
+
+
+def restore_adopted_fakeip():
+    if exists(ADOPT_FAKEIP_UNIT):
+        expected = private_path(FAKEIP_BACKUP / "adopted-unit")
+        require(private_path(ADOPT_FAKEIP_UNIT) == expected,
+                "The active Mihomo Fake-IP systemd configuration changed")
+        ADOPT_FAKEIP_UNIT.unlink()
+        checked("systemctl", "daemon-reload")
+        checked("systemctl", "restart", "mihomo.service", timeout=45)
 
 
 def install_primary(args, rules):
     pair, network, files = preflight(args)
-    require(rules.get("cluster", {}).get("allow_create") is True and rules.get("writes_enabled") is True,
-            "Primary policy does not permit HA setup")
-    require(not exists(RPC_AUTH), "The primary already has a restricted SSH client")
+    adopting = args.get("adopt") is True
+    if adopting:
+        require(rules.get("cluster", {}).get("allow_adopt") is True,
+                "Use the root installer to authorize the existing cluster wizard")
+    else:
+        require(rules.get("cluster", {}).get("allow_create") is True and rules.get("writes_enabled") is True,
+                "Primary policy does not permit HA setup")
+        require(not exists(RPC_AUTH), "The primary already has a restricted SSH client")
     public_key = ssh_key(args["peer_public"])
     previous = private_path(HOST_POLICY, size=64 << 10)
-    policy = json.loads(previous)
+    policy = adopted_policy(pair) if adopting else json.loads(previous)
     scope = policy.setdefault("wg", {})
     require(not scope.get("cluster_vip") or scope["cluster_vip"] == pair.vip,
             "The existing WireGuard policy references another VIP")
@@ -396,16 +601,21 @@ def install_primary(args, rules):
     fakeip_token = args.get("fakeip_token")
     kernel_digest = None
     if fakeip_token:
-        require(mihomo._supports_fakeip_ha(), "Managed Fake-IP migration requires the prepared standalone pool")
+        if adopting:
+            adopt_mihomo_argv(policy["mihomo"])
+        else:
+            require(mihomo._supports_fakeip_ha(), "Managed Fake-IP migration requires the prepared standalone pool")
         kernel_digest = hashlib.sha256(fakeip_kernel(FAKEIP_KERNEL)).hexdigest()
     with tempfile.TemporaryDirectory(prefix="nx-ha-primary-") as raw:
         source = Path(raw)
         trusted_bundle(BUNDLE, source, fakeip=bool(fakeip_token))
+        if adopting:
+            snapshot_adoption((RPC_AUTH, RPC_SUDO, HOST_POLICY))
         begin(args, replica=False, public_key=public_key, policy=(previous, updated),
               kernel_digest=kernel_digest)
-        reciprocal_access(public_key, pair.peer_address)
+        reciprocal_access(public_key, pair.peer_address, replace=adopting)
         cluster.write_file(HOST_POLICY, updated, exclusive=False)
-        configure_gateway(source, pair, network, files, args["port"], replica=False)
+        configure_gateway(source, pair, network, files, args["port"], replica=False, allow_writes=adopting)
         if fakeip_token:
             configure_fakeip(source, pair, files, fakeip_token, replica=False)
     return {"installed": True}
@@ -418,8 +628,22 @@ def install_replica(source):
             "Invalid private HA staging directory")
     args = json.loads(private_path(source / "replica.json"))
     pair, network, files = preflight(args, replica=True)
-    require(not any(exists(p) for p in (ADMIN_CONFIG, ADMIN_STATE, ADMIN_BINARY, UNIT_DIR / BACKEND_UNIT)),
-            "An existing network admin installation cannot be overwritten")
+    adopting = args.get("adopt") is True
+    paths = (ADMIN_CONFIG, ADMIN_STATE, ADMIN_BINARY, UNIT_DIR / BACKEND_UNIT)
+    existing = any(exists(p) for p in paths)
+    previous_config = {}
+    config_path = ADMIN_CONFIG / "controller.json"
+    if existing:
+        require(adopting and "standby_revision" in args, "An existing network admin installation cannot be overwritten")
+        previous_raw = private_path(config_path, size=64 << 10)
+        previous_config = json.loads(previous_raw)
+        leaf = private_path(Path(previous_config["tls_cert"]))
+        require(hashlib.sha256(previous_raw + leaf).hexdigest() == args["standby_revision"]
+                and leaf == files["standby_leaf"] and previous_config["listen"] == f'{pair.address}:{args["port"]}'
+                and previous_config["state_dir"] == str(ADMIN_STATE), "Existing reserve settings changed since preview")
+        private_path(Path(previous_config["tls_key"]))
+    else:
+        require("standby_revision" not in args, "The advertised reserve controller is absent")
     require(USER.fullmatch(text(args["username"], 32)) and PIN.fullmatch(text(args["password_hash"], 64)),
             "Invalid replica administrator identity")
     require(ID.fullmatch(text(args["primary_id"], 32)) and args["primary_id"] != "standby",
@@ -429,51 +653,78 @@ def install_replica(source):
     port = number(args["primary_ssh_port"])
     primary_host_key = ssh_key(args["primary_host_key"])
     private_peer = pem(args["peer_key"], "OPENSSH PRIVATE KEY")
-    private_backend = pem(args["standby_key"], "PRIVATE KEY")
+    private_backend = None if existing else pem(args["standby_key"], "PRIVATE KEY")
     binary = private_path(source / "nx-network-admin", size=40 << 20)
     require(isinstance(args["binary_digest"], str) and HEX.fullmatch(args["binary_digest"])
             and hashlib.sha256(binary).hexdigest() == args["binary_digest"], "Replica executable checksum mismatch")
     fakeip_token = args.get("fakeip_token")
-    kernel = None
+    kernel, kernel_created = None, False
+    policy, primary_public = None, None
+    if adopting:
+        primary_public = ssh_key(args["primary_public"])
+        policy = adopted_policy(pair, discover=True)
     if fakeip_token:
-        require(mihomo._supports_fakeip_ha() and not exists(FAKEIP_KERNEL),
-                "The standby is not prepared for managed Fake-IP migration")
+        if adopting:
+            adopt_mihomo_argv(policy["mihomo"])
+        else:
+            require(mihomo._supports_fakeip_ha() and not exists(FAKEIP_KERNEL),
+                    "The standby is not prepared for managed Fake-IP migration")
         kernel = fakeip_kernel(source / "mihomo-ha")
         require(isinstance(args["mihomo_digest"], str) and HEX.fullmatch(args["mihomo_digest"])
                 and hashlib.sha256(kernel).hexdigest() == args["mihomo_digest"],
                 "Replica Fake-IP kernel checksum mismatch")
+        if adopting and exists(FAKEIP_KERNEL):
+            require(fakeip_kernel(FAKEIP_KERNEL) == kernel, "The standby has a different staged Fake-IP kernel")
+        else:
+            kernel_created = True
+    peer = ADMIN_STATE / "ha-peer.key"
+    pins = ADMIN_STATE / "ha-peer.known_hosts"
     with tempfile.TemporaryDirectory(prefix="nx-ha-replica-") as raw:
         package = Path(raw)
         trusted_bundle(source / "bundle.tar.gz", package, replica=True, fakeip=bool(fakeip_token))
-        begin(args, replica=True, kernel_digest=args.get("mihomo_digest"))
-        if kernel is not None:
+        if adopting:
+            backups = [RPC_AUTH, RPC_SUDO, HOST_POLICY, config_path, ADMIN_BINARY, UNIT_DIR / BACKEND_UNIT, BUNDLE,
+                       peer, pins, Path("/etc/sudoers.d") / ADMIN, Path("/usr/local/sbin/nx-network-agent")]
+            backups.extend(Path("/usr/local/lib/nx-network-agent") / item.name for item in (package / "host").glob("*.py"))
+            snapshot_adoption(backups, fresh_replica=not existing)
+        begin(args, replica=True, kernel_digest=args.get("mihomo_digest"), kernel_created=kernel_created)
+        if kernel_created or adopting:
             FAKEIP_KERNEL.parent.mkdir(mode=0o755, exist_ok=True)
             parent = FAKEIP_KERNEL.parent.lstat()
             require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == 0 and not parent.st_mode & 0o022,
-                    "Unsafe standby kernel package directory")
+                    "Unsafe standby package directory")
             FAKEIP_KERNEL.parent.chmod(0o755)
-            write(FAKEIP_KERNEL, kernel, 0o644)
+        if kernel_created:
+            write(FAKEIP_KERNEL, kernel, 0o755 if adopting else 0o644)
         checked("/bin/sh", str(package / "install-host.sh"), "--mode", "local", timeout=75)
+        if adopting:
+            reciprocal_access(primary_public, pair.peer_address, replace=True)
+            write(HOST_POLICY, json.dumps(policy, indent=2).encode() + b"\n", 0o600, replace=True)
+            write(BUNDLE, private_path(source / "bundle.tar.gz", size=2 << 20), 0o644, replace=True)
         account = pwd.getpwnam(ADMIN)
         require(account.pw_uid != 0 and account.pw_dir == str(ADMIN_STATE), "Unexpected replica service identity")
-        ADMIN_CONFIG.mkdir(mode=0o750)
+        ADMIN_CONFIG.mkdir(mode=0o750, exist_ok=existing)
         os.chown(ADMIN_CONFIG, 0, account.pw_gid)
         os.chmod(ADMIN_CONFIG, 0o750)
         ADMIN_STATE.mkdir(mode=0o700, exist_ok=True)
         os.chown(ADMIN_STATE, account.pw_uid, account.pw_gid)
         os.chmod(ADMIN_STATE, 0o700)
-        peer = ADMIN_STATE / "ha-peer.key"
-        pins = ADMIN_STATE / "ha-peer.known_hosts"
         known = pair.peer_address if port == 22 else f"[{pair.peer_address}]:{port}"
+        require(not exists(peer) and not exists(pins), "An existing HA identity must be preserved")
         write(peer, private_peer, 0o600, account.pw_gid, account.pw_uid)
         write(pins, f"{known} {primary_host_key}\n".encode("ascii"), 0o600, account.pw_gid, account.pw_uid)
-        backend_leaf, backend_key = ADMIN_CONFIG / "tls.crt", ADMIN_CONFIG / "tls.key"
-        write(backend_leaf, files["standby_leaf"], 0o640, account.pw_gid)
-        write(backend_key, private_backend, 0o640, account.pw_gid)
+        if existing:
+            backend_leaf = Path(previous_config["tls_cert"])
+            backend_key = Path(previous_config["tls_key"])
+        else:
+            backend_leaf, backend_key = ADMIN_CONFIG / "tls.crt", ADMIN_CONFIG / "tls.key"
+            write(backend_leaf, files["standby_leaf"], 0o640, account.pw_gid)
+            write(backend_key, private_backend, 0o640, account.pw_gid)
         config = {
-            "listen": f'{pair.address}:{args["port"]}', "tls_cert": str(backend_leaf), "tls_key": str(backend_key),
+            **previous_config, "listen": f'{pair.address}:{args["port"]}',
+            "tls_cert": str(backend_leaf), "tls_key": str(backend_key),
             "username": args["username"], "password_hash": args["password_hash"],
-            "state_dir": str(ADMIN_STATE), "read_only": True,
+            "state_dir": str(ADMIN_STATE), "read_only": not adopting,
             "hosts": [
                 {"id": args["primary_id"], "label": args["primary_label"], "kind": "apu",
                  "transport": "ssh", "address": pair.peer_address, "port": port,
@@ -482,12 +733,15 @@ def install_replica(source):
             ],
             "cluster": {"hosts": [args["primary_id"], "standby"], "interface": pair.interface, "vip": pair.vip},
         }
-        write(ADMIN_CONFIG / "controller.json", json.dumps(config, indent=2).encode() + b"\n", 0o640, account.pw_gid)
-        write(ADMIN_BINARY, binary, 0o755)
-        write(UNIT_DIR / BACKEND_UNIT, private_path(package / BACKEND_UNIT), 0o644)
+        if adopting:
+            config["vip_write_address"] = f'{pair.vip}:{args["port"]}'
+        write(config_path, json.dumps(config, indent=2).encode() + b"\n", 0o640, account.pw_gid, replace=existing)
+        write(ADMIN_BINARY, binary, 0o755, replace=existing)
+        write(UNIT_DIR / BACKEND_UNIT, private_path(package / BACKEND_UNIT), 0o644, replace=existing)
         checked("systemctl", "daemon-reload")
-        checked("systemctl", "enable", "--now", BACKEND_UNIT)
-        configure_gateway(package, pair, network, files, args["port"], replica=True)
+        checked("systemctl", "enable", BACKEND_UNIT)
+        checked("systemctl", "restart", BACKEND_UNIT)
+        configure_gateway(package, pair, network, files, args["port"], replica=True, allow_writes=adopting)
         if fakeip_token:
             configure_fakeip(package, pair, files, fakeip_token, replica=True)
 
@@ -537,7 +791,11 @@ def rollback(token):
         restore_fakeip(state)
     remove_service(VIP_UNIT)
     remove_dir(VIP_CONFIG)
-    if state["replica"]:
+    if state.get("adopt") is True:
+        if state["replica"] and exists(UNIT_DIR / BACKEND_UNIT):
+            checked("systemctl", "disable", "--now", BACKEND_UNIT, timeout=35)
+        restore_adoption(replica=state["replica"])
+    elif state["replica"]:
         remove_service(BACKEND_UNIT)
         ADMIN_BINARY.unlink(missing_ok=True)
         remove_dir(ADMIN_CONFIG)
@@ -573,11 +831,23 @@ def handle(op, args, rules, *, local):
 
 if __name__ == "__main__":
     try:
-        require(os.geteuid() == 0 and len(sys.argv) == 2, "HA replica installer requires root")
+        require(os.geteuid() == 0 and len(sys.argv) in (2, 3), "HA replica installer requires root")
         os.umask(0o077)
-        if sys.argv[1] == "--verify-peer":
+        if len(sys.argv) == 3:
+            require(sys.argv[1] == "--rollback", "Unknown HA operation")
+            rollback(sys.argv[2])
+        elif sys.argv[1] == "--verify-peer":
             verify_primary_peer()
         else:
-            install_replica(Path(sys.argv[1]))
+            source = Path(sys.argv[1])
+            try:
+                install_replica(source)
+            except (ValueError, OSError, KeyError, tarfile.TarError):
+                prior = json.loads(private_path(source / "replica.json"))
+                installation = json.loads(private_path(RECEIPT)) if exists(RECEIPT) else {}
+                if (prior.get("adopt") is True and installation.get("replica") is True
+                        and installation.get("token") == prior.get("token")):
+                    rollback(prior["token"])
+                raise
     except (ValueError, OSError, KeyError, tarfile.TarError):
-        raise SystemExit("Could not install the read-only admin replica") from None
+        raise SystemExit("Could not configure the admin replica") from None

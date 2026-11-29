@@ -71,7 +71,15 @@ func (c *controller) admin(next http.HandlerFunc) http.HandlerFunc {
 		}
 		if r.Method == "POST" {
 			origin := r.Header.Get("Origin")
-			if r.Header.Get("X-NX-Network-Admin") != "1" || (origin != "" && origin != "https://"+r.Host) {
+			expectedHost := r.Host
+			if vip := c.vipWriteAddress(); vip != "" {
+				if !c.fromWritableVIP(r) || !vipWriteRoute(r.URL.Path) {
+					replyError(w, http.StatusForbidden, errors.New("Откройте админку через VIP для изменения настроек"))
+					return
+				}
+				expectedHost = vip
+			}
+			if r.Header.Get("X-NX-Network-Admin") != "1" || (origin != "" && origin != "https://"+expectedHost) {
 				replyError(w, http.StatusForbidden, errors.New("Запрос должен исходить из админки"))
 				return
 			}
@@ -91,7 +99,7 @@ func uiAsset(w http.ResponseWriter, name, contentType string) {
 }
 
 func (c *controller) inventoryContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	if c.readOnly() {
+	if c.readOnly() || c.vipWriteAddress() != "" {
 		return context.WithTimeout(ctx, 8*time.Second)
 	}
 	return context.WithCancel(ctx)
@@ -99,6 +107,9 @@ func (c *controller) inventoryContext(ctx context.Context) (context.Context, con
 
 func (c *controller) routes(mux *http.ServeMux) {
 	c.clusterRoutes(mux)
+	mux.HandleFunc("GET /ha/ready", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("GET /ha/health", func(w http.ResponseWriter, r *http.Request) {
 		if !c.readOnly() {
 			http.NotFound(w, r)
@@ -115,7 +126,7 @@ func (c *controller) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /ui/style.css", c.admin(func(w http.ResponseWriter, _ *http.Request) {
 		uiAsset(w, "style.css", "text/css; charset=utf-8")
 	}))
-	mux.HandleFunc("GET /api/hosts", c.admin(func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api/hosts", c.admin(func(w http.ResponseWriter, r *http.Request) {
 		type publicHost struct {
 			ID       string `json:"id"`
 			Label    string `json:"label"`
@@ -125,10 +136,17 @@ func (c *controller) routes(mux *http.ServeMux) {
 		}
 		registered := c.registeredHosts()
 		hosts := make([]publicHost, 0, len(registered))
-		for _, h := range registered {
-			hosts = append(hosts, publicHost{h.ID, h.Label, h.Kind, h.Transport == "local", c.readOnly() || c.standbyReadOnly(h.ID)})
+		vip := c.vipWriteAddress()
+		readOnly := c.readOnly() || (vip != "" && !c.fromWritableVIP(r))
+		if vip != "" && !readOnly {
+			ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+			defer cancel()
+			readOnly = c.verifyVIPLeader(ctx) != nil
 		}
-		response := map[string]any{"hosts": hosts, "read_only": c.readOnly()}
+		for _, h := range registered {
+			hosts = append(hosts, publicHost{h.ID, h.Label, h.Kind, h.Transport == "local", readOnly || c.standbyReadOnly(h.ID)})
+		}
+		response := map[string]any{"hosts": hosts, "read_only": readOnly, "cluster_writes": vip != ""}
 		if pair := c.clusterConfig(); len(pair.Hosts) > 0 {
 			response["cluster"] = pair
 		}
@@ -159,9 +177,9 @@ func (c *controller) routes(mux *http.ServeMux) {
 		}
 		replyJSON(w, http.StatusOK, result)
 	}))
-	mux.HandleFunc("GET /api/jobs", c.admin(func(w http.ResponseWriter, _ *http.Request) {
-		jobs := c.journal.views()
-		if c.readOnly() {
+	mux.HandleFunc("GET /api/jobs", c.admin(func(w http.ResponseWriter, r *http.Request) {
+		jobs := c.visibleJobs(r.Context())
+		if c.readOnly() || (c.vipWriteAddress() != "" && !c.fromWritableVIP(r)) {
 			for i := range jobs {
 				jobs[i].Rollbackable = false
 			}
@@ -322,7 +340,7 @@ func hashPassword() error {
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "version" {
-		fmt.Println("0.1.7")
+		fmt.Println("0.1.8")
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "fakeip-broker" {

@@ -146,6 +146,157 @@ class MihomoTest(unittest.TestCase):
             self.preview(["DOMAIN,example.net"])
 
 
+class ExistingMihomoSubscriptionsTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name).resolve()
+        self.config = self.home / "config.yaml"
+        self.original = b"""# Existing gateway
+mode: rule
+tun:
+  enable: true
+  auto-route: true
+proxies:
+  - {name: static, type: http, server: example.net, port: 8080}
+proxy-providers:
+  operator:
+    type: file
+    path: ./original.yaml
+# Keep existing policy comments
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [DIRECT, static]
+    use: [operator]
+  - {name: Other, type: select, proxies: [DIRECT]}
+rules:
+  - MATCH,PROXY
+"""
+        self.config.write_bytes(self.original)
+        self.config.chmod(0o600)
+        self.state = self.home / "state"
+        self.selected = "static"
+        self.reload_count = 0
+        self.fail_reloads = 0
+        self.providers = {}
+        self.policy = {
+            "config": str(self.config), "binary": str(self.home / "mihomo"),
+            "controller": {"address": "127.0.0.1:9090"}, "subscription_groups": ["PROXY"],
+        }
+        self.proposal = {
+            "action": "upsert", "name": "fixture", "route": "vpn",
+            "url": "https://example.net/subscription?token=synthetic-secret",
+        }
+        for replacement in (
+            patch.object(mihomo, "STATE_DIR", self.state),
+            patch.object(mihomo, "_adopted_live_config"),
+            patch.object(mihomo, "_validate_config"),
+            patch.object(mihomo, "_controller_request", side_effect=self.controller),
+            patch.object(mihomo, "_systemctl", return_value=SimpleNamespace(stdout=b"active")),
+        ):
+            replacement.start()
+            self.addCleanup(replacement.stop)
+
+    def controller(self, _controller, method, path, body=None):
+        proxy = {"type": "Selector", "now": self.selected,
+                 "all": ["DIRECT", "static", "[NX fixture] fixture-proxy"]}
+        if (method, path) == ("GET", "/proxies"):
+            return {"proxies": {"PROXY": proxy}}
+        if (method, path) == ("GET", "/proxies/PROXY"):
+            return proxy
+        if (method, path) == ("PUT", "/configs?force=false"):
+            self.assertEqual(body, b"{}")
+            self.reload_count += 1
+            if self.fail_reloads:
+                self.fail_reloads -= 1
+                raise ValueError("Mihomo reload failed")
+            self.selected = "DIRECT"
+            self.providers = {
+                name: {"vehicleType": "File", "proxies": [{"type": "Http", "name": "[NX fixture] fixture-proxy"}]}
+                for name in yaml.safe_load(self.config.read_bytes()).get("proxy-providers", {})
+            }
+            return None
+        if (method, path) == ("PUT", "/proxies/PROXY"):
+            self.selected = json.loads(body)["name"]
+            return None
+        if (method, path) == ("GET", "/providers/proxies"):
+            return {"providers": self.providers}
+        self.fail(f"Unexpected request: {method} {path}")
+
+    def apply_subscription(self):
+        plan = mihomo.handle("mihomo.subscription.preview", self.proposal, self.policy)
+        self.assertNotIn("synthetic-secret", json.dumps(plan))
+        self.assertEqual(self.config.read_bytes(), self.original)
+        with patch.object(mihomo, "_download_subscription", return_value=b"fixture-payload"):
+            return mihomo.handle("mihomo.subscription.apply", {
+                **self.proposal, "revision": plan["revision"],
+            }, self.policy)
+
+    def test_adopted_provider_preserves_gateway_and_rollback_restores_original_bytes(self):
+        result = self.apply_subscription()
+        self.assertEqual(len(result["state_fingerprint"]), 64)
+        self.assertEqual(self.selected, "static")
+        current = yaml.safe_load(self.config.read_bytes())
+        original = yaml.safe_load(self.original)
+        provider = current["proxy-providers"].pop("nx-sub-fixture")
+        self.assertEqual(current["proxy-groups"][0]["use"].pop(), "nx-sub-fixture")
+        self.assertEqual(current, original)
+        self.assertIn(b"# Keep existing policy comments", self.config.read_bytes())
+        self.assertNotIn(b"synthetic-secret", self.config.read_bytes())
+        payload = self.home / provider["path"]
+        self.assertEqual(payload.read_bytes(), b"fixture-payload")
+        self.assertEqual(payload.stat().st_mode & 0o777, 0o600)
+        rows = mihomo.handle("mihomo.inventory", {}, self.policy)["subscriptions"]
+        self.assertEqual(rows, [{"name": "fixture", "exits": ["Http 1"], "exit_count": 1}])
+        mihomo.handle("mihomo.rollback", {"token": result["token"]}, self.policy)
+        self.assertEqual(self.config.read_bytes(), self.original)
+        self.assertEqual(self.selected, "static")
+        self.assertEqual(self.reload_count, 2)
+
+    def test_adopted_reload_failure_restores_persistent_and_runtime_state(self):
+        self.fail_reloads = 1
+        with self.assertRaisesRegex(ValueError, "previous profile restored"):
+            self.apply_subscription()
+        self.assertEqual(self.config.read_bytes(), self.original)
+        self.assertEqual(self.selected, "static")
+        self.assertEqual(self.reload_count, 2)
+
+    def test_adopted_subscription_rejects_external_selector_changes_before_rollback(self):
+        result = self.apply_subscription()
+        self.selected = "DIRECT"
+        candidate = self.config.read_bytes()
+        with self.assertRaisesRegex(ValueError, "selector change"):
+            mihomo.handle("mihomo.rollback", {"token": result["token"]}, self.policy)
+        self.assertEqual(self.config.read_bytes(), candidate)
+        self.assertEqual(self.selected, "DIRECT")
+
+    def test_select_an_adopted_exit_and_rollback_without_reloading_configuration(self):
+        self.apply_subscription()
+        args = {"action": "select", "name": "fixture", "group": "PROXY", "exit": 1}
+        config = self.config.read_bytes()
+        plan = mihomo.handle("mihomo.subscription.preview", args, self.policy)
+        self.assertEqual(plan["summary"]["exit_label"], "Http 1")
+        self.assertNotIn("fixture-proxy", json.dumps(plan))
+        result = mihomo.handle("mihomo.subscription.apply", {**args, "revision": plan["revision"]}, self.policy)
+        self.assertEqual(self.selected, "[NX fixture] fixture-proxy")
+        self.assertNotIn("fixture-proxy", json.dumps(result))
+        mihomo.handle("mihomo.rollback", {"token": result["token"]}, self.policy)
+        self.assertEqual(self.selected, "static")
+        self.assertEqual(self.reload_count, 1)
+        self.assertEqual(self.config.read_bytes(), config)
+
+    def test_external_config_changes_make_adopted_preview_stale(self):
+        plan = mihomo.handle("mihomo.subscription.preview", self.proposal, self.policy)
+        modified = self.original + b"# operator adjustment\n"
+        self.config.write_bytes(modified)
+        with patch.object(mihomo, "_download_subscription") as download:
+            with self.assertRaisesRegex(ValueError, "stale"):
+                mihomo.handle("mihomo.subscription.apply", {**self.proposal, "revision": plan["revision"]}, self.policy)
+        download.assert_not_called()
+        self.assertEqual(self.config.read_bytes(), modified)
+
+
 class MihomoInstallerTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

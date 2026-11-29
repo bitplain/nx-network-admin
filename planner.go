@@ -23,9 +23,12 @@ import (
 )
 
 var (
-	interfaceName    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$`)
-	subscriptionName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
-	errBusy          = errors.New("Дождитесь завершения текущей операции")
+	interfaceName                = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$`)
+	subscriptionName             = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
+	subscriptionStatePattern     = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	subscriptionGroupPattern     = regexp.MustCompile(`^[^,\x00-\x1f\x7f]{1,128}$`)
+	subscriptionExitLabelPattern = regexp.MustCompile(`^[A-Za-z0-9]+ [1-9][0-9]?$`)
+	errBusy                      = errors.New("Дождитесь завершения текущей операции")
 )
 
 type proposal struct {
@@ -33,6 +36,7 @@ type proposal struct {
 	Hosts        []string `json:"hosts"`
 	Interface    string   `json:"interface,omitempty"`
 	Name         string   `json:"name,omitempty"`
+	PublicKey    string   `json:"public_key,omitempty"`
 	AllowedIPs   []string `json:"allowed_ips,omitempty"`
 	Endpoint     string   `json:"endpoint,omitempty"`
 	DNS          []string `json:"dns,omitempty"`
@@ -44,12 +48,15 @@ type proposal struct {
 	Action       string   `json:"action,omitempty"`
 	URL          string   `json:"url,omitempty"`
 	Route        string   `json:"route,omitempty"`
+	Group        string   `json:"group,omitempty"`
+	Exit         int      `json:"exit,omitempty"`
 }
 
 type hostPreview struct {
-	ID       string          `json:"id"`
-	Revision string          `json:"revision"`
-	Summary  json.RawMessage `json:"summary"`
+	ID                string          `json:"id"`
+	Revision          string          `json:"revision"`
+	Summary           json.RawMessage `json:"summary"`
+	SubscriptionState string          `json:"state_fingerprint,omitempty"`
 }
 
 type draftPlan struct {
@@ -98,6 +105,25 @@ type wgInterface struct {
 type wgSnapshot struct {
 	Owner      bool          `json:"vip_owner"`
 	Interfaces []wgInterface `json:"interfaces"`
+}
+
+type wgRevokeSummary struct {
+	Interface string   `json:"interface"`
+	PublicKey string   `json:"public_key"`
+	Present   *bool    `json:"present"`
+	Name      string   `json:"name,omitempty"`
+	Allowed   []string `json:"allowed_ips"`
+}
+
+func revokeSummary(raw json.RawMessage, request map[string]any) (wgRevokeSummary, error) {
+	var found wgRevokeSummary
+	if err := json.Unmarshal(raw, &found); err != nil ||
+		found.Interface != request["interface"] || found.PublicKey != request["public_key"] ||
+		found.Present == nil {
+		return wgRevokeSummary{}, errRPC
+	}
+	slices.Sort(found.Allowed)
+	return found, nil
 }
 
 type gatewaySnapshot struct {
@@ -284,6 +310,9 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 	if len(p.Hosts) == 0 || len(p.Hosts) > 2 || (len(p.Hosts) == 2 && p.Hosts[0] == p.Hosts[1]) {
 		return out, errors.New("Выберите один хост или пару APU")
 	}
+	if err := c.verifyVIPProposal(ctx, p); err != nil {
+		return out, err
+	}
 	for _, id := range p.Hosts {
 		if _, ok := c.lookupHost(id); !ok {
 			return out, errors.New("Хост не зарегистрирован")
@@ -294,6 +323,25 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 	}
 	order := p.Hosts
 	switch p.Kind {
+	case "wg.revoke":
+		if !interfaceName.MatchString(p.Interface) || !validKey(p.PublicKey) {
+			return out, errors.New("Неверный интерфейс или публичный ключ клиента")
+		}
+		pair := c.clusterConfig()
+		if len(order) == 2 {
+			if p.Interface != pair.Interface {
+				return out, errors.New("Для пары доступен только настроенный HA-интерфейс")
+			}
+			var err error
+			order, out.active, out.server, _, err = c.clusterOrder(ctx, order, p.Interface)
+			if err != nil {
+				return out, err
+			}
+		} else if p.Interface == pair.Interface && slices.Contains(pair.Hosts, order[0]) {
+			return out, errors.New("Для действующего HA-интерфейса выберите обе APU")
+		}
+		out.args["interface"], out.args["public_key"] = p.Interface, p.PublicKey
+		out.Summary = "Отозвать профиль WireGuard " + p.Interface
 	case "wg.peer":
 		if !idPattern.MatchString(p.Name) || !interfaceName.MatchString(p.Interface) {
 			return out, errors.New("Неверное имя профиля или интерфейса")
@@ -399,10 +447,26 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 		out.args["provider"], out.args["rules"] = p.Provider, p.Rules
 		out.Summary = "Обновить список правил " + p.Provider
 	case "mihomo.subscription":
-		if len(order) != 1 || (p.Route != "" && p.Route != "direct" && p.Route != "vpn") {
-			return out, errors.New("Выберите один хост и допустимый маршрут")
+		if p.Route != "" && p.Route != "direct" && p.Route != "vpn" {
+			return out, errors.New("Укажите допустимый режим подписок")
 		}
-		if p.Action == "route" {
+		if len(order) == 2 {
+			var err error
+			order, out.active, _, _, err = c.clusterOrder(ctx, order, "")
+			if err != nil {
+				return out, err
+			}
+		}
+		if p.Action == "select" {
+			if !subscriptionName.MatchString(p.Name) || !subscriptionGroupPattern.MatchString(p.Group) ||
+				p.Group != strings.TrimSpace(p.Group) || p.Exit < 1 || p.Exit > 30 || p.URL != "" || p.Route != "" {
+				return out, errors.New("Выберите выход подписки и разрешённую группу Mihomo")
+			}
+			out.args["name"], out.args["group"], out.args["exit"] = p.Name, p.Group, p.Exit
+			out.Summary = "Выбрать выход VPN-подписки " + p.Name
+		} else if p.Group != "" || p.Exit != 0 {
+			return out, errors.New("Группа и номер выхода нужны для выбора выхода подписки")
+		} else if p.Action == "route" {
 			if p.Name != "" || p.URL != "" || p.Route == "" {
 				return out, errors.New("Для переключения укажите только маршрут")
 			}
@@ -435,6 +499,8 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 		return out, errors.New("Операция не поддерживается")
 	}
 
+	var revoked *wgRevokeSummary
+	var subscriptionState string
 	for _, id := range order {
 		row := hostPreview{ID: id}
 		target, _ := c.lookupHost(id)
@@ -445,12 +511,36 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 		if row.Revision == "" || len(row.Revision) > 160 {
 			return out, errRPC
 		}
+		if p.Kind == "wg.revoke" {
+			summary, err := revokeSummary(row.Summary, out.args)
+			if err != nil {
+				return out, err
+			}
+			if *summary.Present {
+				if revoked != nil && !slices.Equal(revoked.Allowed, summary.Allowed) {
+					return out, errors.New("Адреса выбранного клиента различаются на узлах пары")
+				}
+				revoked = &summary
+			}
+			row.Summary, _ = json.Marshal(summary)
+		}
 		if p.Kind == "mihomo.subscription" {
+			if len(order) == 2 {
+				if !subscriptionStatePattern.MatchString(row.SubscriptionState) {
+					return out, errRPC
+				}
+				if subscriptionState != "" && subscriptionState != row.SubscriptionState {
+					return out, errors.New("Состояние подписок различается на узлах пары")
+				}
+				subscriptionState = row.SubscriptionState
+			}
 			var summary struct {
 				Name              string `json:"name,omitempty"`
 				Action            string `json:"action"`
 				Route             string `json:"route"`
 				SubscriptionCount int    `json:"subscription_count"`
+				Group             string `json:"group,omitempty"`
+				ExitLabel         string `json:"exit_label,omitempty"`
 			}
 			if err := json.Unmarshal(row.Summary, &summary); err != nil {
 				return out, errRPC
@@ -459,9 +549,23 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 			if summary.Route != "vpn" && summary.Route != "direct" {
 				return out, errRPC
 			}
+			if p.Action == "select" {
+				if summary.Group != p.Group || !subscriptionExitLabelPattern.MatchString(summary.ExitLabel) {
+					return out, errRPC
+				}
+			} else {
+				summary.Group, summary.ExitLabel = "", ""
+			}
 			row.Summary, _ = json.Marshal(summary)
 		}
+		row.SubscriptionState = ""
 		out.Hosts = append(out.Hosts, row)
+	}
+	if p.Kind == "wg.revoke" && revoked == nil {
+		return out, errors.New("Профиль отсутствует на выбранных APU")
+	}
+	if revoked != nil && revoked.Name != "" {
+		out.Summary = "Отозвать профиль WireGuard " + revoked.Name
 	}
 	out.ID = rand.Text()
 	c.mu.Lock()
@@ -497,7 +601,7 @@ type applyView struct {
 func (c *controller) verifyOrder(ctx context.Context, p draftPlan) error {
 	if p.active == "" {
 		pair := c.clusterConfig()
-		if (p.kind == "wg.peer" || p.kind == "gateway") && len(p.Hosts) == 1 && p.args["interface"] == pair.Interface && slices.Contains(pair.Hosts, p.Hosts[0].ID) {
+		if (p.kind == "wg.peer" || p.kind == "wg.revoke" || p.kind == "gateway") && len(p.Hosts) == 1 && p.args["interface"] == pair.Interface && slices.Contains(pair.Hosts, p.Hosts[0].ID) {
 			return errors.New("Интерфейс подключён к кластеру. Создайте новый предпросмотр для пары")
 		}
 		return nil
@@ -509,10 +613,13 @@ func (c *controller) verifyOrder(ctx context.Context, p draftPlan) error {
 	if active != p.active || (p.server != "" && server != p.server) {
 		return errors.New("Роль APU или серверный ключ изменились. Создайте новый предпросмотр")
 	}
+	if c.vipWriteAddress() != "" && !c.isLocalLeader(active) {
+		return errors.New("Этот узел больше не владеет VIP. Создайте новый предпросмотр")
+	}
 	return nil
 }
 
-func (c *controller) rollbackReceipts(row *job) bool {
+func (c *controller) rollbackReceipts(row *job, attempt string) bool {
 	original := slices.Clone(row.Receipts)
 	for i := len(original) - 1; i >= 0; i-- {
 		item := original[i]
@@ -524,6 +631,9 @@ func (c *controller) rollbackReceipts(row *job) bool {
 		cancel()
 		if err == nil {
 			row.Receipts = slices.DeleteFunc(row.Receipts, func(r receipt) bool { return r == item })
+			if attempt != "" && c.checkpointJob(*row, attempt) != nil {
+				return false
+			}
 		}
 	}
 	return len(row.Receipts) == 0
@@ -544,19 +654,27 @@ func (c *controller) apply(id string) (applyView, error) {
 	if !ok || p.expires.Before(time.Now()) {
 		return applyView{}, errors.New("Предпросмотр устарел или уже был применён")
 	}
+	leaderCtx, stopLeaderCheck := context.WithTimeout(context.Background(), 8*time.Second)
+	err := c.verifyVIPLeader(leaderCtx)
+	stopLeaderCheck()
+	if err != nil {
+		return applyView{}, err
+	}
 	row := job{jobView: jobView{ID: id, Kind: p.kind, Status: "applying", CreatedAt: time.Now(), Summary: p.Summary}}
 	row.Interface, _ = p.args["interface"].(string)
 	row.Revisions = make(map[string]string, len(p.Hosts))
 	for _, h := range p.Hosts {
 		row.Revisions[h.ID] = h.Revision
 	}
-	if err := c.journal.save(row); err != nil {
-		return applyView{}, errors.New("Журнал недоступен")
+	attempt, err := c.beginJob(row)
+	if err != nil {
+		return applyView{}, fmt.Errorf("Не удалось открыть операцию в журнале: %w", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 	var applyErr error
 	var unknown bool
+	var subscriptionState string
 	for _, h := range p.Hosts {
 		if err := c.verifyOrder(ctx, p); err != nil {
 			applyErr = err
@@ -564,20 +682,41 @@ func (c *controller) apply(id string) (applyView, error) {
 		}
 		p.args["revision"] = h.Revision
 		var reply struct {
-			Token string `json:"token"`
+			Token             string `json:"token"`
+			SubscriptionState string `json:"state_fingerprint"`
 		}
 		target, _ := c.lookupHost(h.ID)
 		if err := c.rpc(ctx, target, p.kind+".apply", p.args, &reply); err != nil {
 			applyErr = fmt.Errorf("%s: %w", h.ID, err)
 			unknown = errors.Is(err, errRPC)
+			var recovery uncertainAgentResult
+			if errors.As(err, &recovery) && recovery.token != "" {
+				row.Receipts = append(row.Receipts, receipt{h.ID, recovery.token})
+				_ = c.checkpointJob(row, attempt)
+			}
 			break
 		}
 		if reply.Token != "" {
 			row.Receipts = append(row.Receipts, receipt{h.ID, reply.Token})
-			if err := c.journal.save(row); err != nil {
+			if err := c.checkpointJob(row, attempt); err != nil {
 				applyErr = errors.New("Не удалось записать подтверждение. Выполнен запрос на откат")
 				break
 			}
+		}
+		if p.kind == "wg.revoke" {
+			summary, err := revokeSummary(h.Summary, p.args)
+			if err != nil || *summary.Present != (reply.Token != "") {
+				applyErr = errors.New("Не удалось подтвердить отзыв профиля WireGuard")
+				unknown = true
+				break
+			}
+		}
+		if p.kind == "mihomo.subscription" && len(p.Hosts) == 2 {
+			if !subscriptionStatePattern.MatchString(reply.SubscriptionState) || (subscriptionState != "" && subscriptionState != reply.SubscriptionState) {
+				applyErr = errors.New("Узлы получили разные результаты обновления подписок")
+				break
+			}
+			subscriptionState = reply.SubscriptionState
 		}
 	}
 	if applyErr == nil {
@@ -586,8 +725,12 @@ func (c *controller) apply(id string) (applyView, error) {
 	if applyErr != nil {
 		row.Status, row.Detail = "failed", applyErr.Error()
 		if len(row.Receipts) > 0 {
-			row.Status = "rolled_back"
-			if !c.rollbackReceipts(&row) {
+			// Keep the claimed phase until the last rollback receipt has
+			// been persisted. A terminal status releases or blocks writers.
+			row.Status = "applying"
+			if c.rollbackReceipts(&row, attempt) {
+				row.Status = "rolled_back"
+			} else {
 				row.Status = "rollback_failed"
 			}
 		}
@@ -598,7 +741,7 @@ func (c *controller) apply(id string) (applyView, error) {
 		row.Status = "done"
 	}
 	row.Rollbackable = len(row.Receipts) > 0 && (row.Status == "done" || row.Status == "rollback_failed")
-	if err := c.journal.save(row); err != nil {
+	if err := c.checkpointJob(row, attempt); err != nil {
 		return applyView{}, errors.New("Результат не удалось записать в журнал. Проверьте инвентарь")
 	}
 	result := applyView{jobView: row.jobView}
@@ -616,7 +759,13 @@ func (c *controller) rollback(id string) (jobView, error) {
 	if c.readOnly() {
 		return jobView{}, errors.New("Аддон работает в режиме чтения")
 	}
-	row, ok := c.journal.get(id)
+	leaderCtx, stopLeaderCheck := context.WithTimeout(context.Background(), 8*time.Second)
+	err := c.verifyVIPLeader(leaderCtx)
+	stopLeaderCheck()
+	if err != nil {
+		return jobView{}, err
+	}
+	row, ok := c.rollbackJob(id)
 	if !ok || !row.Rollbackable {
 		return jobView{}, errors.New("Откат этой операции недоступен")
 	}
@@ -646,14 +795,16 @@ func (c *controller) rollback(id string) (jobView, error) {
 		}
 	}
 	row.Status, row.Rollbackable = "rolling_back", false
-	if err := c.journal.save(row); err != nil {
-		return jobView{}, errors.New("Журнал недоступен")
+	attempt, err := c.beginJob(row)
+	if err != nil {
+		return jobView{}, fmt.Errorf("Не удалось открыть откат в журнале: %w", err)
 	}
-	row.Status, row.Detail = "rolled_back", ""
-	if !c.rollbackReceipts(&row) {
+	if c.rollbackReceipts(&row, attempt) {
+		row.Status, row.Detail = "rolled_back", ""
+	} else {
 		row.Status, row.Detail, row.Rollbackable = "rollback_failed", "Не все хосты подтвердили откат", true
 	}
-	if err := c.journal.save(row); err != nil {
+	if err := c.checkpointJob(row, attempt); err != nil {
 		return jobView{}, errors.New("Результат отката не удалось записать в журнал")
 	}
 	return row.jobView, nil
