@@ -207,6 +207,12 @@ function hostName(id) {
   return state.hosts.find((host) => host.id === id)?.label || id || missing;
 }
 
+function hostsInDisplayOrder(items) {
+  const order = new Map(values(state.cluster?.hosts).map((id, index) => [id, index]));
+  const rank = (item) => order.get(typeof item === "string" ? item : item?.id ?? item?.host) ?? order.size;
+  return [...values(items)].sort((left, right) => rank(left) - rank(right));
+}
+
 function splitList(value) {
   return String(value || "").split(/[\s,]+/u).filter(Boolean);
 }
@@ -1579,7 +1585,7 @@ function renderPreview(plan, request) {
       ["DNS", values(plan.client_dns).length ? plan.client_dns : missing],
     ]));
   }
-  const hosts = values(plan.hosts).map((host) => {
+  const hosts = hostsInDisplayOrder(plan.hosts).map((host) => {
     const item = element("article", subscription ? "preview-node subscription-preview" : "preview-node");
     item.append(element("h3", "", hostName(host.id)));
     const revision = subscription ? subscriptionPublicText(host.revision) : host.revision;
@@ -1726,21 +1732,23 @@ function openReceipt(job, profile, name) {
   clearProfile();
   notice("receipt-error");
   state.receipt = job;
+  const hosts = values(job.hosts);
   const details = detailList([
     ["Операция", operations[job.kind] || job.kind],
     ["Состояние", statusTag(job.status)],
     ["Создана", job.created_at ? formatDate(job.created_at) : ""],
     ["Запись", job.id ? element("code", "", job.id) : null],
     ["Описание", job.summary],
-    ["Узлы", values(job.hosts).every((host) => typeof host === "string") ? values(job.hosts).map(hostName).join(", ") : ""],
+    ["Узлы", hosts.every((host) => typeof host === "string") ? hostsInDisplayOrder(hosts).map(hostName).join(", ") : ""],
     ["Подробности", job.detail || job.error],
   ]);
   const info = get("receipt-info");
   info.replaceChildren(details);
-  if (job.receipt || job.results || job.verification || (Array.isArray(job.hosts) && job.hosts.some((item) => typeof item === "object"))) {
+  const result = job.receipt || job.results || job.verification || (hosts.some((item) => typeof item === "object") ? hosts : null);
+  if (result) {
     const section = element("section", "receipt-details");
     section.append(element("h3", "", "Результаты по узлам"));
-    section.append(detailBlock(job.receipt || job.results || job.verification || job.hosts));
+    section.append(detailBlock(Array.isArray(result) ? hostsInDisplayOrder(result) : result));
     info.append(section);
   }
   get("rollback-job").hidden = state.readOnly !== false || Boolean(profile) || !job.id || job.rollbackable !== true;
