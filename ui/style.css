@@ -204,6 +204,19 @@ tbody tr:hover { background: var(--raised); }
 .exit-member > code { min-width: 0; overflow-wrap: anywhere; }
 .exit-group > p { margin-top: .48rem; font-size: .81rem; }
 .exit-group > .button { margin-top: .68rem; }
+.shared-fallback { min-width: 0; }
+.shared-fallback-title { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .65rem; }
+.shared-fallback-title h2 { overflow-wrap: anywhere; }
+.shared-fallback-order { width: 100%; table-layout: fixed; }
+.shared-fallback-order th, .shared-fallback-order td { padding: .56rem .8rem; overflow-wrap: anywhere; }
+.shared-fallback-order thead th:first-child { width: 3rem; }
+.shared-fallback-order thead th:nth-child(n + 3) { width: 25%; }
+.shared-fallback-order tbody th { font-weight: 620; }
+.shared-fallback-order .tag { white-space: normal; }
+.shared-fallback-rank { color: var(--muted); font-family: var(--mono); }
+.vpn-node-details > summary { padding: .58rem .12rem; color: var(--muted); cursor: pointer; }
+.vpn-node-details > .mihomo-hosts { margin-top: .4rem; }
+#vpn-exit-hosts > .notice { margin: 0; }
 .legacy-vpn-subscriptions { border-top: 1px solid var(--line-soft); }
 .legacy-vpn-subscriptions > summary { padding: .68rem 1rem; color: var(--muted); font-size: .84rem; cursor: pointer; }
 .subscriptions { padding: .77rem 1rem .88rem; border-top: 1px solid var(--line-soft); background: #11191e; }
@@ -376,6 +389,10 @@ legend { padding: 0 .22rem; color: var(--muted); font-size: .84rem; font-weight:
 @media (max-width: 480px) {
   .nav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .observer-vip { align-items: flex-start; flex-direction: column; }
+  .shared-fallback-order th, .shared-fallback-order td { padding: .45rem .34rem; }
+  .shared-fallback-order thead th:first-child { width: 1.5rem; }
+  .shared-fallback-order thead th:nth-child(n + 3) { width: 27%; }
+  .shared-fallback-order .tag { line-height: 1.23; padding-inline: .23rem; }
   .subscription-preview .detail-list { grid-template-columns: minmax(0, 4fr) minmax(0, 3fr); }
   .cluster-review .detail-list { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 }

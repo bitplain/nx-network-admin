@@ -999,6 +999,25 @@ function renderSubscriptions(host, mihomo) {
   return section;
 }
 
+function exitFlags(group, member) {
+  const flags = element("div", "exit-flags");
+  if (member.name === group.active) flags.append(tag("Текущий", "ok"));
+  const [status, tone] = member.alive === true ? exitStatuses.up :
+    member.alive === false ? exitStatuses.down : exitStatuses.unknown;
+  flags.append(tag(status, tone));
+  return flags;
+}
+
+function configureExitsButton(host, group) {
+  const control = button(operations["mihomo.fallback"], () => openOperation("mihomo.fallback", host.id, { group: group.name }));
+  control.setAttribute("aria-label", "Настроить выходы группы " + group.name);
+  return control;
+}
+
+function visibleExitGroups(host) {
+  return values(inventory(host.id).mihomo?.exit_groups).filter((group) => subscriptionPublicText(group?.name));
+}
+
 function renderExitGroup(host, group, showActions) {
   const section = element("section", "exit-group");
   const head = element("header", "exit-group-header");
@@ -1009,68 +1028,160 @@ function renderExitGroup(host, group, showActions) {
   section.append(head);
   const members = element(automatic ? "ol" : "ul", "exit-members");
   members.setAttribute("aria-label", automatic ? "Порядок переключения" : "Выходы группы");
-  const active = subscriptionPublicText(group.active);
   for (const member of values(group.members)) {
     const name = subscriptionPublicText(member?.name);
     if (!name) continue;
     const row = element("li");
     const line = element("div", "exit-member");
-    const flags = element("div", "exit-flags");
-    if (name === active) flags.append(tag("Текущий", "ok"));
-    const [status, tone] = member.alive === true ? exitStatuses.up : member.alive === false ? exitStatuses.down : exitStatuses.unknown;
-    flags.append(tag(status, tone));
-    line.append(element("code", "", name), flags);
+    line.append(element("code", "", name), exitFlags(group, member));
     row.append(line);
     members.append(row);
   }
   if (members.childElementCount) section.append(members);
   else section.append(element("p", "muted", "Состав группы недоступен."));
-  const target = { group: group.name };
-  if (showActions && automatic && targetChoices("mihomo.fallback", host.id, target).length) {
-    const configure = button(operations["mihomo.fallback"], () => openOperation("mihomo.fallback", host.id, target));
-    configure.setAttribute("aria-label", "Настроить выходы группы " + group.name);
-    section.append(configure);
+  if (showActions && automatic && targetChoices("mihomo.fallback", host.id, { group: group.name }).length) {
+    section.append(configureExitsButton(host, group));
   }
   return section;
 }
 
+function renderVpnExitHost(host, groups, showActions) {
+  const data = inventory(host.id);
+  const mihomo = data.mihomo;
+  const article = element("article", "mihomo-card");
+  const head = element("header", "mihomo-card-header");
+  head.append(element("h2", "", hostName(host.id)));
+  if (host.read_only === true) head.append(tag("Только чтение"));
+  article.append(head);
+  if (!mihomo?.installed) {
+    article.append(empty(data.error || data.mihomo_error || (mihomo ? "Mihomo не установлен." : "Сведения о Mihomo недоступны.")));
+    return article;
+  }
+  if (groups.length) {
+    const list = element("div", "exit-groups");
+    list.append(...groups.map((group) => renderExitGroup(host, group, showActions)));
+    article.append(list);
+  } else if (!visibleExitGroups(host).length) {
+    article.append(empty("Mihomo не вернул данные о группах выходов."));
+  }
+  if (needsSubscriptionSetup(mihomo)) {
+    article.append(renderSubscriptions(host, mihomo));
+  } else if (values(mihomo.subscriptions).length) {
+    const subscriptions = element("details", "legacy-vpn-subscriptions");
+    subscriptions.append(element("summary", "", "Подписки"), renderSubscriptions(host, mihomo));
+    article.append(subscriptions);
+  }
+  return article;
+}
+
+function sharedFallbacks(hosts) {
+  const groupsByNode = hosts.map((host) => inventory(host.id).mihomo?.installed ?
+    visibleExitGroups(host).filter((group) => group.type === "Fallback") : []);
+  const nativeGroupExists = groupsByNode.some((groups, index) => groups.some((group) =>
+    group.name !== inventory(hosts[index].id).mihomo?.subscription_dedicated_group));
+  const primaryGroups = groupsByNode.map((groups, index) => groups.filter((group) =>
+    !nativeGroupExists || group.name !== inventory(hosts[index].id).mihomo?.subscription_dedicated_group));
+  const [first, second] = primaryGroups;
+  const shared = [];
+  for (const group of first) {
+    const peer = second.find((item) => item.name === group.name);
+    if (!peer) continue;
+    const order = values(group.members).map((member) => subscriptionPublicText(member?.name));
+    const peerOrder = values(peer.members).map((member) => subscriptionPublicText(member?.name));
+    if (!order.length || order.length !== peerOrder.length || new Set(order).size !== order.length ||
+        !order.every((name, index) => name && name === peerOrder[index])) continue;
+    if (Array.isArray(group.configured) && Array.isArray(peer.configured) &&
+        (group.configured.length !== peer.configured.length ||
+          !group.configured.every((name, index) => name === peer.configured[index]))) continue;
+    shared.push([group, peer]);
+  }
+  const missingNodes = hosts.filter((host) => !inventory(host.id).mihomo?.installed || !visibleExitGroups(host).length);
+  const groupCount = new Set(primaryGroups.flatMap((groups) => groups.map((group) => group.name))).size;
+  return { shared, missingNodes, divergent: groupCount > shared.length };
+}
+
+function renderSharedFallback(hosts, groups) {
+  const name = groups[0].name;
+  const card = element("article", "mihomo-card shared-fallback");
+  const header = element("header", "mihomo-card-header");
+  const title = element("div", "shared-fallback-title");
+  title.append(element("h2", "mono", name), tag("Автопереключение", "ok"));
+  header.append(title);
+  if (targetChoices("mihomo.fallback", hosts[0].id, { group: name }).some((choice) => choice.ids.length === 2)) {
+    header.append(configureExitsButton(hosts[0], groups[0]));
+  }
+  const table = element("table", "shared-fallback-order");
+  table.setAttribute("aria-label", "Порядок переключения · " + name);
+  const columns = table.createTHead().insertRow();
+  for (const label of ["№", "Выход", ...hosts.map((host) => hostName(host.id))]) {
+    const cell = element("th", "", label);
+    cell.scope = "col";
+    columns.append(cell);
+  }
+  const body = table.createTBody();
+  groups[0].members.forEach((member, index) => {
+    const row = body.insertRow();
+    row.append(element("td", "shared-fallback-rank", index + 1));
+    const exit = element("th");
+    exit.scope = "row";
+    exit.append(element("code", "", member.name));
+    row.append(exit);
+    groups.forEach((group) => row.insertCell().append(exitFlags(group, group.members[index])));
+  });
+  card.append(header, table);
+  return card;
+}
+
 function renderVpnExits() {
   const ordered = hostsInDisplayOrder(state.hosts);
+  const pair = values(state.cluster?.hosts).map((id) => ordered.find((host) => host.id === id) || { id });
   const add = { action: "upsert" };
   const source = state.clusterWrites && ordered.find((host) => needsSubscriptionSetup(inventory(host.id).mihomo) &&
     targetChoices("mihomo.subscription", host.id, add).length);
   const actions = source ? [button("Добавить VPN-выход", () => openOperation("mihomo.subscription", source.id, add), "button primary")] : [];
   get("vpn-exit-actions").replaceChildren(...actions);
-  const nodes = ordered.map((host) => {
-    const data = inventory(host.id);
-    const mihomo = data.mihomo;
-    const article = element("article", "mihomo-card");
-    const head = element("header", "mihomo-card-header");
-    head.append(element("h2", "", hostName(host.id)));
-    if (host.read_only === true) head.append(tag("Только чтение"));
-    article.append(head);
-    if (!mihomo?.installed) {
-      article.append(empty(data.error || data.mihomo_error || (mihomo ? "Mihomo не установлен." : "Сведения о Mihomo недоступны.")));
-      return article;
-    }
-    const groups = element("div", "exit-groups");
-    const pair = values(state.cluster?.hosts);
-    const showActions = !state.clusterWrites || pair[0] === host.id;
-    for (const group of values(mihomo.exit_groups)) {
-      if (subscriptionPublicText(group?.name)) groups.append(renderExitGroup(host, group, showActions));
-    }
-    if (groups.childElementCount) article.append(groups);
-    else article.append(empty("Mihomo не вернул данные о группах выходов."));
-    if (needsSubscriptionSetup(mihomo)) {
-      article.append(renderSubscriptions(host, mihomo));
-    } else if (values(mihomo.subscriptions).length) {
-      const subscriptions = element("details", "legacy-vpn-subscriptions");
-      subscriptions.append(element("summary", "", "Подписки"), renderSubscriptions(host, mihomo));
-      article.append(subscriptions);
-    }
-    return article;
+  const output = get("vpn-exit-hosts");
+  if (!ordered.length) {
+    output.replaceChildren(empty(state.loaded ? "В реестре нет подключённых узлов." : "Загрузка узлов…"));
+    return;
+  }
+  if (pair.length !== 2) {
+    output.replaceChildren(...ordered.map((host) => renderVpnExitHost(host, visibleExitGroups(host), true)));
+    return;
+  }
+
+  const { shared, missingNodes, divergent } = sharedFallbacks(pair);
+  const panels = shared.map((groups) => renderSharedFallback(pair, groups));
+  const commonNames = new Set(shared.map(([group]) => group.name));
+  const nodeGroups = pair.map((host) => visibleExitGroups(host).filter((group) => !commonNames.has(group.name)));
+  const otherHosts = ordered.filter((host) => !pair.some((node) => node.id === host.id));
+  const nodeDetails = pair.map((host, index) => {
+    const mihomo = inventory(host.id).mihomo;
+    return nodeGroups[index].length || values(mihomo?.subscriptions).length || needsSubscriptionSetup(mihomo);
   });
-  get("vpn-exit-hosts").replaceChildren(...(nodes.length ? nodes : [empty(state.loaded ? "В реестре нет подключённых узлов." : "Загрузка узлов…")]));
+  if ((missingNodes.length || divergent) && !(source && !shared.length && !divergent)) {
+    const message = missingNodes.length ?
+      "Нет данных о VPN-выходах · " + missingNodes.map((host) => hostName(host.id)).join(", ") :
+      "Состав или порядок групп различается на узлах.";
+    panels.push(element("p", "notice", message));
+  }
+  if (!shared.length || missingNodes.length || divergent || nodeDetails.some(Boolean)) {
+    const nodes = pair.flatMap((host, index) =>
+      !shared.length || missingNodes.length || divergent || nodeDetails[index] ?
+        [renderVpnExitHost(host, nodeGroups[index], !state.clusterWrites || index === 0)] : []);
+    if (shared.length) {
+      const details = element("details", "vpn-node-details");
+      details.open = missingNodes.length > 0 || divergent;
+      const stack = element("div", "mihomo-hosts");
+      stack.append(...nodes);
+      details.append(element("summary", "", "Подробнее по узлам"), stack);
+      panels.push(details);
+    } else {
+      panels.push(...nodes);
+    }
+  }
+  panels.push(...otherHosts.map((host) => renderVpnExitHost(host, visibleExitGroups(host), true)));
+  output.replaceChildren(...panels);
 }
 
 function renderMihomo() {
