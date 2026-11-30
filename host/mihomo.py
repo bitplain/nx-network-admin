@@ -104,6 +104,8 @@ OPERATIONS = {
     "mihomo.domain.apply": ("provider", "domain", "domain_type", "revision"),
     "mihomo.provider.preview": ("provider", "group"),
     "mihomo.provider.apply": ("provider", "group", "revision"),
+    "mihomo.peer_exit.preview": ("interface", "public_key", "exit"),
+    "mihomo.peer_exit.apply": ("interface", "public_key", "exit", "revision"),
     "mihomo.fallback.preview": ("group", "members"),
     "mihomo.fallback.apply": ("group", "members", "revision"),
     "mihomo.subscription.preview": ("action",),
@@ -111,6 +113,14 @@ OPERATIONS = {
     "mihomo.rollback": ("token",),
     "mihomo.probe": ("provider", "domain"),
 }
+
+
+def _peer_routes():
+    if __package__:
+        from . import peer_routes
+    else:
+        import peer_routes
+    return peer_routes
 
 
 class MihomoRecoveryError(RuntimeError):
@@ -1106,6 +1116,10 @@ def _plan_created_provider(host, args):
     _require(name not in live_providers, "Mihomo rule provider already exists in the running configuration")
     owned, state = _created_provider_state()
     candidate, position = _provider_create_config(original, name, group, "./" + str(path.relative_to(host.home)), fake_ip)
+    synchronized = _peer_routes().refresh_rules(original, candidate)
+    if synchronized != candidate:
+        candidate = synchronized
+        position = _yaml_object(candidate)["rules"].index(f"RULE-SET,{name},{group}") + 1
     runtime = _provider_runtime(host, group, document)
     rules = [rule] if rule else []
     payload = _provider_bytes(rules)
@@ -2620,6 +2634,8 @@ def _recover(policy):
                 _restore_created_provider(_Host(policy), transaction)
             elif transaction["kind"] == "fallback_members":
                 _restore_fallback(_Host(policy), transaction)
+            elif transaction["kind"] == "peer_exit":
+                _peer_routes().restore(_Host(policy), transaction)
             else:
                 _restore_install(transaction, pending=True)
             _finish_transaction(transaction, "rolled_back")
@@ -2642,6 +2658,8 @@ def _rollback(host, args):
         _check_created_provider_rollback(host, transaction, pending=False)
     elif transaction["kind"] == "fallback_members":
         _check_fallback_rollback(host, transaction, pending=False)
+    elif transaction["kind"] == "peer_exit":
+        _peer_routes().check_rollback(host, transaction, pending=False)
     else:
         _require(host.managed, "No managed Mihomo installation to roll back")
         _require(not host.subscription_state["subscriptions"], "Mihomo uninstall refused after subscription changes")
@@ -2660,6 +2678,8 @@ def _rollback(host, args):
             _restore_created_provider(host, transaction)
         elif transaction["kind"] == "fallback_members":
             _restore_fallback(host, transaction)
+        elif transaction["kind"] == "peer_exit":
+            _peer_routes().restore(host, transaction)
         else:
             _restore_install(transaction)
         _finish_transaction(transaction, "rolled_back")
@@ -2729,7 +2749,7 @@ def _probe(host, args):
     return result
 
 
-def handle(op, args, policy):
+def handle(op, args, policy, *, wg_policy=None, peer_routes_write=False):
     """Apply a fixed operation to the local host and return JSON-safe metadata."""
     _require(isinstance(op, str) and op in OPERATIONS, "Unsupported Mihomo operation")
     _require(isinstance(args, dict), "Invalid Mihomo arguments")
@@ -2742,7 +2762,18 @@ def handle(op, args, policy):
     _require(required <= set(args) <= required | optional, "Invalid Mihomo arguments")
     try:
         if op == "mihomo.inventory":
-            return _inventory(_Host(policy))
+            host = _Host(policy)
+            result = _inventory(host)
+            if wg_policy is not None:
+                try:
+                    view = _peer_routes().inventory(host, wg_policy)
+                    if not peer_routes_write:
+                        for peer in view["peers"]:
+                            peer["editable"] = False
+                    result["peer_routes"] = view
+                except (ValueError, OSError):
+                    result["peer_routes"] = {"supported": False, "exits": [], "peers": []}
+            return result
         if op == "mihomo.rules.preview":
             return _plan_rules(_Host(policy), args)[0]
         if op == "mihomo.domain.preview":
@@ -2751,6 +2782,9 @@ def handle(op, args, policy):
             return _plan_created_provider(_Host(policy), args)[0]
         if op == "mihomo.fallback.preview":
             return _plan_fallback(_Host(policy), args)[0]
+        if op == "mihomo.peer_exit.preview":
+            _require(wg_policy is not None and peer_routes_write, "Host policy permits read-only routing")
+            return _peer_routes().preview(_Host(policy), wg_policy, args)
         if op == "mihomo.install.preview":
             return _plan_install(_Host(policy))
         if op == "mihomo.probe":
@@ -2769,6 +2803,9 @@ def handle(op, args, policy):
                 return _apply_created_provider(host, args)
             if op == "mihomo.fallback.apply":
                 return _apply_fallback(host, args)
+            if op == "mihomo.peer_exit.apply":
+                _require(wg_policy is not None and peer_routes_write, "Host policy permits read-only routing")
+                return _peer_routes().apply(host, wg_policy, args)
             if op == "mihomo.install.apply":
                 return _apply_install(host, args)
             if op == "mihomo.subscription.apply":

@@ -41,6 +41,8 @@ METHODS = {
     "mihomo.domain.apply": ({"provider", "domain", "domain_type", "revision"}, set()),
     "mihomo.provider.preview": ({"provider", "group"}, {"domain", "domain_type", "fake_ip"}),
     "mihomo.provider.apply": ({"provider", "group", "revision"}, {"domain", "domain_type", "fake_ip"}),
+    "mihomo.peer_exit.preview": ({"interface", "public_key", "exit"}, set()),
+    "mihomo.peer_exit.apply": ({"interface", "public_key", "exit", "revision"}, set()),
     "mihomo.fallback.preview": ({"group", "members"}, set()),
     "mihomo.fallback.apply": ({"group", "members", "revision"}, set()),
     "mihomo.subscription.preview": ({"action"}, {"name", "url", "route", "group", "exit", "automatic"}),
@@ -237,6 +239,9 @@ def execute(op, args, rules):
         from wireguard import handle
     else:
         from mihomo import handle
+        if op == "mihomo.inventory" or op.startswith("mihomo.peer_exit."):
+            return handle(op, args, rules.get("mihomo", {}), wg_policy=rules.get("wg", {}),
+                          peer_routes_write=write_allowed(rules, "mihomo"))
     return handle(op, args, rules.get(subsystem, {}))
 
 

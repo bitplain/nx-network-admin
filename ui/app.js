@@ -20,6 +20,7 @@ const operations = {
   "mihomo.provider": "Создать список правил",
   "mihomo.subscription": "Управление VPN-подписками",
   "mihomo.fallback": "Настроить выходы",
+  "mihomo.peer_exit": "VPN-выход клиента",
   "cluster.adopt": "Подключение готового кластера",
   "cluster.create": "Создание кластера",
 };
@@ -851,6 +852,69 @@ function nodeCell(host, row) {
   return cell;
 }
 
+function peerRoute(id, peer) {
+  return values(inventory(id).mihomo?.peer_routes?.peers).find((route) =>
+    route?.interface === peer.interface && route?.public_key === peer.publicKey);
+}
+
+function peerRouteAddresses(route) {
+  return [...values(route?.addresses)].sort().join(",");
+}
+
+function samePeerRoute(left, right) {
+  return Boolean(left && right && left.mode === right.mode && (left.exit || "") === (right.exit || "") &&
+    peerRouteAddresses(left) === peerRouteAddresses(right));
+}
+
+function peerExitName(exit) {
+  return subscriptionPublicText(exit) || "По правилам Mihomo";
+}
+
+function peerExitIndicator(route) {
+  if (!route || !["default", "managed", "legacy", "conflict"].includes(route.mode)) return tag("Нет данных");
+  if (route.mode === "conflict") return tag("Конфликт правил", "warn");
+  const name = route.mode === "default" ? "" : subscriptionPublicText(route.exit);
+  const caption = element("span", "peer-exit-caption");
+  if (route.mode === "legacy") {
+    if (name) caption.append(element("code", "", name));
+    caption.append(tag("Существующее правило"));
+  } else {
+    caption.append(name ? element("code", "", name) : element("span", "", peerExitName("")));
+  }
+  return caption;
+}
+
+function peerExitCell(peer, hosts) {
+  const cell = element("td", "peer-exit-cell");
+  const { cluster } = state;
+  const pair = cluster?.interface === peer.interface && values(cluster?.hosts).some((id) => peer.nodes.has(id)) ?
+    cluster.hosts : [];
+  const sources = hosts.filter((host) => peer.nodes.has(host.id) || pair.includes(host.id));
+  const rows = sources.map((host) => peerRoute(host.id, peer));
+  if (rows.length > 1 && !rows.every((route) => samePeerRoute(route, rows[0]))) {
+    const list = element("div", "peer-exit-nodes");
+    rows.forEach((route, index) => {
+      const host = sources[index];
+      const record = element("div", "peer-exit-node");
+      record.append(element("span", "muted", hostName(host.id)),
+        peer.nodes.has(host.id) ? peerExitIndicator(route) : tag("Клиент отсутствует"));
+      list.append(record);
+    });
+    if (rows.every(Boolean) && !rows.every((route) => peerRouteAddresses(route) === peerRouteAddresses(rows[0]))) {
+      list.append(tag("Адреса клиента различаются", "warn"));
+    }
+    cell.append(list);
+  } else {
+    cell.append(peerExitIndicator(rows[0]));
+  }
+  if (peerExitChoices(peer).length) {
+    const control = button("Выбрать выход", () => openOperation("mihomo.peer_exit", "", peer));
+    control.setAttribute("aria-label", "Выбрать VPN-выход для " + ([...peer.names][0] || [...peer.addresses][0] || peer.publicKey));
+    cell.append(control);
+  }
+  return cell;
+}
+
 function renderPeers() {
   const filter = get("interface-filter");
   const interfaces = new Set(state.hosts.flatMap((host) => values(inventory(host.id).wireguard?.interfaces).map((device) => device.name)));
@@ -871,7 +935,13 @@ function renderPeers() {
   }
 
   const writable = state.readOnly === false;
-  const headers = ["Клиент / публичный ключ", "Allowed IPs", "Интерфейс", ...state.hosts.map((host) => host.label || host.id)];
+  const hosts = hostsInDisplayOrder(state.hosts);
+  const showRoutes = hosts.some((host) => {
+    const routes = inventory(host.id).mihomo?.peer_routes;
+    return routes?.supported === true || values(routes?.peers).length > 0;
+  });
+  const headers = ["Клиент / публичный ключ", "Allowed IPs", "Интерфейс", ...hosts.map((host) => host.label || host.id)];
+  if (showRoutes) headers.push("VPN-выход");
   if (writable) headers.push("Действия");
   const [scroll, body] = makeTable(headers, "Состояние клиентов WireGuard по узлам");
   for (const peer of filtered) {
@@ -884,7 +954,8 @@ function renderPeers() {
     if (!peer.addresses.size) addresses.textContent = missing;
     const device = element("td");
     device.append(element("code", "", peer.interface));
-    row.append(identity, addresses, device, ...state.hosts.map((host) => nodeCell(host, peer)));
+    row.append(identity, addresses, device, ...hosts.map((host) => nodeCell(host, peer)));
+    if (showRoutes) row.append(peerExitCell(peer, hosts));
     if (writable) {
       const actions = element("td");
       if (revokeChoices(peer).length) {
@@ -1344,7 +1415,7 @@ async function refresh() {
   });
 }
 
-const clusterWriteKinds = new Set(["wg.peer", "wg.revoke", "mihomo.rules", "mihomo.domain", "mihomo.provider", "mihomo.subscription", "mihomo.fallback"]);
+const clusterWriteKinds = new Set(["wg.peer", "wg.revoke", "mihomo.rules", "mihomo.domain", "mihomo.provider", "mihomo.subscription", "mihomo.fallback", "mihomo.peer_exit"]);
 
 function sharedRuleProviders(hosts) {
   const sets = hosts.map((id) => values(inventory(id).mihomo?.providers)
@@ -1378,6 +1449,7 @@ function eligibleHosts(kind) {
       case "mihomo.subscription": return data.mihomo?.installed === true && data.mihomo.subscriptions_managed === true;
       case "mihomo.fallback": return data.mihomo?.installed === true &&
         values(data.mihomo.exit_groups).some((group) => group.type === "Fallback" && group.editable === true);
+      case "mihomo.peer_exit": return data.mihomo?.peer_routes?.supported === true;
       default: return false;
     }
   });
@@ -1468,8 +1540,36 @@ function editableFallback(id, name) {
     group.name === name && group.type === "Fallback" && group.editable === true && Array.isArray(group.configured));
 }
 
+function peerExitChoices(peer) {
+  if (!peer) return [];
+  const hosts = eligibleHosts("mihomo.peer_exit");
+  const { cluster } = state;
+  const pair = cluster?.interface === peer.interface ? values(cluster?.hosts) : [];
+  const sharedPeer = pair.some((id) => peer.nodes.has(id));
+  const candidates = new Map();
+  for (const host of hosts) {
+    if (!peer.nodes.has(host.id)) continue;
+    const route = peerRoute(host.id, peer);
+    if (route?.editable !== true || !["default", "managed"].includes(route.mode) || !peerRouteAddresses(route)) continue;
+    const exits = [...new Set(values(inventory(host.id).mihomo?.peer_routes?.exits).map(subscriptionPublicText).filter(Boolean))];
+    if (exits.length) candidates.set(host.id, { route, exits });
+  }
+  const choices = state.clusterWrites ? [] : hosts.filter((host) =>
+    candidates.has(host.id) && (!sharedPeer || !pair.includes(host.id))
+  ).map((host) => ({ ids: [host.id], label: hostName(host.id), exits: candidates.get(host.id).exits }));
+  if (sharedPeer && pair.every((id) => candidates.has(id))) {
+    const [left, right] = pair.map((id) => candidates.get(id));
+    const exits = left.exits.filter((exit) => right.exits.includes(exit));
+    if (samePeerRoute(left.route, right.route) && exits.length) {
+      choices.unshift({ ids: pair, label: "Пара HA · " + pair.map(hostName).join(" / "), exits });
+    }
+  }
+  return choices;
+}
+
 function targetChoices(kind, id = "", provider = null) {
   if (kind === "wg.revoke") return revokeChoices(provider);
+  if (kind === "mihomo.peer_exit") return peerExitChoices(provider);
   const hosts = eligibleHosts(kind);
   const single = hosts.filter((host) => (!id || host.id === id) &&
     (kind !== "wg.peer" || peerInterfaces([host.id]).length) &&
@@ -1818,6 +1918,38 @@ function fallbackFields(group, host) {
   return field;
 }
 
+function peerExitFields(peer, choices) {
+  const field = element("div", "span-all peer-exit-fields");
+  const client = [...peer.names].join(" / ") || [...peer.addresses][0] || "Без имени";
+  field.append(detailList([["Клиент", client], ["Интерфейс", peer.interface]]));
+  for (const [key, value] of [["interface", peer.interface], ["public_key", peer.publicKey]]) {
+    const input = element("input");
+    input.name = key;
+    input.type = "hidden";
+    input.value = value;
+    field.append(input);
+  }
+  const label = element("label", "", "VPN-выход");
+  const control = element("select");
+  control.name = "exit";
+  control.id = "peer-vpn-exit";
+  label.append(control);
+  field.append(label);
+  const renderOptions = () => {
+    const checked = checkedHosts();
+    const target = choices.find((choice) => choice.ids.join(",") === checked.join(","));
+    if (!target) return;
+    const previous = subscriptionPublicText(peerRoute(checked[0], peer)?.exit);
+    const available = target.exits.includes(previous) || !previous ? target.exits : [...target.exits, previous];
+    control.replaceChildren(new Option(peerExitName(""), ""), ...available.map((exit) => new Option(exit, exit)));
+    control.value = previous;
+  };
+  field.addEventListener("targetchange", renderOptions);
+  field.id = "peer-exit-fields";
+  renderOptions();
+  return field;
+}
+
 function openOperation(kind, id = "", details = null) {
   const choices = targetChoices(kind, id, details);
   if (!choices.length) return;
@@ -1828,7 +1960,7 @@ function openOperation(kind, id = "", details = null) {
   get("plan-preview").hidden = true;
   const subscription = kind === "mihomo.subscription";
   get("editor-heading").textContent = subscription ? (details.action === "upsert" && !details.name ? "Добавить VPN-выход" : subscriptionActions[details.action]) : operations[kind];
-  get("editor-context").textContent = subscription || kind === "mihomo.fallback" ? sections["vpn-exits"] : kind.startsWith("wg.") || kind === "gateway" ? "WireGuard" : "Mihomo";
+  get("editor-context").textContent = subscription || kind === "mihomo.fallback" ? sections["vpn-exits"] : kind.startsWith("wg.") || kind === "gateway" || kind === "mihomo.peer_exit" ? "WireGuard" : "Mihomo";
   const revoke = kind === "wg.revoke";
   const remove = revoke || subscription && details.action === "delete";
   const applyButton = get("apply-plan");
@@ -1852,6 +1984,7 @@ function openOperation(kind, id = "", details = null) {
       renderPlanInterfaces();
       renderPlanRuleChoices();
       get("fallback-fields")?.dispatchEvent(new Event("targetchange"));
+      get("peer-exit-fields")?.dispatchEvent(new Event("targetchange"));
     });
     return label;
   });
@@ -1874,6 +2007,7 @@ function openOperation(kind, id = "", details = null) {
   if (kind === "mihomo.domain" || kind === "mihomo.provider") fields = ruleChangeFields(kind);
   if (subscription) fields = subscriptionFields(details.action, details.name, inventory(id).mihomo);
   if (kind === "mihomo.fallback") fields = [fallbackFields(details.group, id)];
+  if (kind === "mihomo.peer_exit") fields = [peerExitFields(details, choices)];
   get("plan-fields").replaceChildren(...fields);
   renderPlanInterfaces();
   renderPlanRuleChoices();
@@ -1928,6 +2062,16 @@ function readPlan() {
     if (plan.members.some((name) => !current.includes(name) && !available.includes(name))) {
       throw new Error("Один из выбранных выходов отсутствует на выбранных узлах.");
     }
+  }
+  if (kind === "mihomo.peer_exit") {
+    plan.interface = read("interface");
+    plan.public_key = read("public_key");
+    plan.peer_exit = read("exit");
+    const peer = peerRows().find((item) => item.interface === plan.interface && item.publicKey === plan.public_key);
+    const choice = peerExitChoices(peer).find((option) => option.ids.join(",") === hosts.join(","));
+    if (!choice) throw new Error("Данные о VPN-выходе изменились. Откройте настройки клиента заново.");
+    if (plan.peer_exit === (peerRoute(hosts[0], peer)?.exit || "")) throw new Error("Выберите другой VPN-выход.");
+    if (plan.peer_exit && !choice.exits.includes(plan.peer_exit)) throw new Error("Этот выход недоступен на выбранных узлах.");
   }
   if (kind === "mihomo.subscription") {
     plan.action = read("action");
@@ -2084,6 +2228,15 @@ function renderPreview(plan, request) {
         ["Порядок переключения", values(failover_order).map(subscriptionPublicText).filter(Boolean).join(" → ")],
         [groups.length ? "Доступность выходов в группах" : "Маршрут управляемых правил", Object.hasOwn(routes, route) ? routes[route] : ""],
         ["Подписок после применения", Number.isInteger(subscription_count) ? subscription_count : null],
+      ]));
+    } else if (request.kind === "mihomo.peer_exit") {
+      const proposed = host.summary || {};
+      item.append(detailList([
+        ["Интерфейс", proposed.interface],
+        ["Адреса клиента", values(proposed.addresses)],
+        ["Сейчас", peerExitName(proposed.before)],
+        ["После применения", peerExitName(proposed.after)],
+        ["Затронуто правил", proposed.affected_rules],
       ]));
     } else if (request.kind === "mihomo.fallback") {
       const proposed = host.summary || {};

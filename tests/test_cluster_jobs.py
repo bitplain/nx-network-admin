@@ -53,16 +53,18 @@ class ClusterJobsTests(unittest.TestCase):
         self.assertEqual(json.loads(self.state.read_bytes())["active"], "")
         self.put("begin", dict(self.row, id="B" * 26), "E" * 26)
 
-    def test_fallback_group_edit_can_checkpoint_and_roll_back(self):
-        row = dict(self.row, kind="mihomo.fallback")
-        self.put("begin", row)
-        finished = dict(row, status="done", rollbackable=True,
-                        receipts=[{"host": "a", "token": "one"}, {"host": "b", "token": "two"}])
-        self.put("save", finished)
-        rollback = dict(finished, status="rolling_back", rollbackable=False)
-        self.put("begin", rollback, "R" * 26)
-        self.put("save", dict(rollback, status="rolled_back", receipts=[]), "R" * 26)
-        self.assertEqual(self.lookup("list")["jobs"][0]["status"], "rolled_back")
+    def test_mihomo_route_edits_can_checkpoint_and_roll_back(self):
+        for kind, job_id in (("mihomo.fallback", "F" * 26), ("mihomo.peer_exit", "P" * 26)):
+            with self.subTest(kind=kind):
+                row = dict(self.row, kind=kind, id=job_id)
+                self.put("begin", row)
+                finished = dict(row, status="done", rollbackable=True,
+                                receipts=[{"host": "a", "token": "one"}, {"host": "b", "token": "two"}])
+                self.put("save", finished)
+                rollback = dict(finished, status="rolling_back", rollbackable=False)
+                self.put("begin", rollback, "R" * 26)
+                self.put("save", dict(rollback, status="rolled_back", receipts=[]), "R" * 26)
+                self.assertEqual(self.lookup("get", id=job_id)["row"]["status"], "rolled_back")
 
     def test_uncertain_operation_blocks_new_writes(self):
         self.put("begin")

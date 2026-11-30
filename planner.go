@@ -55,7 +55,16 @@ type proposal struct {
 	Route        string   `json:"route,omitempty"`
 	Group        string   `json:"group,omitempty"`
 	Exit         int      `json:"exit,omitempty"`
+	PeerExit     *string  `json:"peer_exit,omitempty"`
 	Members      []string `json:"members,omitempty"`
+}
+
+type peerExitSummary struct {
+	Interface     string   `json:"interface"`
+	Addresses     []string `json:"addresses"`
+	Before        string   `json:"before"`
+	After         string   `json:"after"`
+	AffectedRules int      `json:"affected_rules"`
 }
 
 type mihomoFallbackSummary struct {
@@ -553,6 +562,26 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 		} else {
 			out.Summary = "Создать список правил " + p.Provider
 		}
+	case "mihomo.peer_exit":
+		if !interfaceName.MatchString(p.Interface) || !validKey(p.PublicKey) || p.PeerExit == nil ||
+			(*p.PeerExit != "" && !safeMihomoMember(*p.PeerExit)) {
+			return out, errors.New("Укажите клиента WireGuard и существующий VPN-выход или обычный маршрут")
+		}
+		pair := c.clusterConfig()
+		if len(order) == 2 {
+			if p.Interface != pair.Interface {
+				return out, errors.New("Для пары доступен только настроенный HA-интерфейс")
+			}
+			var err error
+			order, out.active, out.server, _, err = c.clusterOrder(ctx, order, p.Interface)
+			if err != nil {
+				return out, err
+			}
+		} else if p.Interface == pair.Interface && slices.Contains(pair.Hosts, order[0]) {
+			return out, errors.New("Для действующего HA-интерфейса выберите обе APU")
+		}
+		out.args["interface"], out.args["public_key"], out.args["exit"] = p.Interface, p.PublicKey, *p.PeerExit
+		out.Summary = "Изменить VPN-выход клиента WireGuard"
 	case "mihomo.fallback":
 		if !safeMihomoMember(p.Group) || !validMihomoMembers(p.Members) {
 			return out, errors.New("Укажите существующую группу Mihomo и непустой список выходов по порядку")
@@ -640,6 +669,8 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 	var subscriptionState string
 	var ruleChangeGroup string
 	var fallbackBefore []string
+	var peerExitBefore *peerExitSummary
+	var peerExitPolicy string
 	for _, id := range order {
 		row := hostPreview{ID: id}
 		target, _ := c.lookupHost(id)
@@ -724,6 +755,25 @@ func (c *controller) preview(ctx context.Context, p proposal) (draftPlan, error)
 			}
 			row.Summary, _ = json.Marshal(summary)
 		}
+		if p.Kind == "mihomo.peer_exit" {
+			var summary peerExitSummary
+			if json.Unmarshal(row.Summary, &summary) != nil || summary.Interface != p.Interface ||
+				summary.After != *p.PeerExit || summary.AffectedRules < 1 || !subscriptionStatePattern.MatchString(row.SubscriptionState) ||
+				(summary.Before != "" && !safeMihomoMember(summary.Before)) {
+				return out, errRPC
+			}
+			addresses, err := prefixes(summary.Addresses, 16, true)
+			if err != nil || !slices.Equal(addresses, summary.Addresses) {
+				return out, errRPC
+			}
+			if peerExitBefore != nil && (!slices.Equal(addresses, peerExitBefore.Addresses) ||
+				summary.Before != peerExitBefore.Before || summary.AffectedRules != peerExitBefore.AffectedRules ||
+				row.SubscriptionState != peerExitPolicy) {
+				return out, errors.New("Адреса клиента, прежний выход или набор общих правил различаются на узлах пары")
+			}
+			peerExitBefore, peerExitPolicy = &summary, row.SubscriptionState
+			row.Summary, _ = json.Marshal(summary)
+		}
 		if p.Kind == "mihomo.fallback" {
 			var summary mihomoFallbackSummary
 			if json.Unmarshal(row.Summary, &summary) != nil || summary.Group != p.Group ||
@@ -797,7 +847,7 @@ type applyView struct {
 func (c *controller) verifyOrder(ctx context.Context, p draftPlan) error {
 	if p.active == "" {
 		pair := c.clusterConfig()
-		if (p.kind == "wg.peer" || p.kind == "wg.revoke" || p.kind == "gateway") && len(p.Hosts) == 1 && p.args["interface"] == pair.Interface && slices.Contains(pair.Hosts, p.Hosts[0].ID) {
+		if (p.kind == "wg.peer" || p.kind == "wg.revoke" || p.kind == "gateway" || p.kind == "mihomo.peer_exit") && len(p.Hosts) == 1 && p.args["interface"] == pair.Interface && slices.Contains(pair.Hosts, p.Hosts[0].ID) {
 			return errors.New("Интерфейс подключён к кластеру. Создайте новый предпросмотр для пары")
 		}
 		return nil
@@ -904,6 +954,18 @@ func (c *controller) apply(id string) (applyView, error) {
 			if err != nil || *summary.Present != (reply.Token != "") {
 				applyErr = errors.New("Не удалось подтвердить отзыв профиля WireGuard")
 				unknown = true
+				break
+			}
+		}
+		if p.kind == "mihomo.peer_exit" {
+			var summary peerExitSummary
+			if json.Unmarshal(h.Summary, &summary) != nil {
+				applyErr, unknown = errRPC, true
+				break
+			}
+			if (summary.Before != summary.After) != (reply.Token != "") {
+				applyErr = errors.New("Узел не подтвердил ожидаемое закрепление VPN-выхода")
+				unknown = reply.Token == ""
 				break
 			}
 		}

@@ -862,6 +862,14 @@ def _apply_interface(summary, *, token=None):
     return {"token": path.name, "public_key": public_key, "summary": summary, "revision": revision}
 
 
+def _peer_routes():
+    if __package__:
+        from . import peer_routes
+    else:
+        import peer_routes
+    return peer_routes
+
+
 def _rollback(args, policy):
     path = _state_path(args["token"])
     if not STATE_DIR.exists() or not path.exists():
@@ -875,6 +883,8 @@ def _rollback(args, policy):
     if state["kind"] not in {"peer", "revoked_peer", "interface"} or state["status"] not in {"prepared", "committed", "rolled_back"}:
         raise WireGuardError("Invalid WireGuard rollback record")
     if state["status"] != "rolled_back":
+        if state["kind"] in {"peer", "interface"}:
+            _peer_routes().guard_wireguard_rollback(state)
         _check_config_dir()
         _restore(path, state)
     return {"rolled_back": True, "interface": name}
@@ -901,11 +911,13 @@ def handle(op, args, policy):
         if op == "wg.rollback":
             return _rollback(args, policy)
         if op.startswith("wg.peer."):
+            _peer_routes().guard_wireguard(op, args)
             summary, revision, config, live = _peer_preflight(args, policy)
             if op.endswith(".apply"):
                 _matches(args["revision"], revision)
                 return _apply_peer(summary, config, live)
         elif op.startswith("wg.revoke."):
+            _peer_routes().guard_wireguard(op, args)
             summary, revision, config, live, installed, runtime_section = _revoke_preflight(args, policy)
             if op.endswith(".apply"):
                 _matches(args["revision"], revision)

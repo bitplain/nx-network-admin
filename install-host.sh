@@ -149,7 +149,7 @@ fi
 install -d -o "$account" -g "$account" -m 0700 "$home"
 install -d -m 0755 /usr/local/lib/nx-network-agent /usr/local/sbin
 install -m 0644 "$base/host/wireguard.py" "$base/host/mihomo.py" "$base/host/cluster.py" "$base/host/cluster_wg.py" /usr/local/lib/nx-network-agent/
-for module in adopt subscriptions gateway cluster_mihomo cluster_ha bootstrap cluster_update cluster_jobs; do
+for module in adopt subscriptions gateway cluster_mihomo cluster_ha bootstrap cluster_update cluster_jobs peer_routes; do
     if [ -f "$base/host/$module.py" ]; then
         install -m 0644 "$base/host/$module.py" /usr/local/lib/nx-network-agent/
     fi

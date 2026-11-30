@@ -155,6 +155,7 @@ OPTIONAL_LIMITS = {
     "host/cluster_update.py": 256 * 1024,
     "host/cluster_jobs.py": 32 * 1024,
     "host/subscriptions.py": 256 * 1024,
+    "host/peer_routes.py": 64 * 1024,
     "THIRD_PARTY_NOTICES.txt": 256 * 1024,
     "install-observer.sh": 128 * 1024,
     "install-vip.sh": 128 * 1024,

@@ -55,7 +55,7 @@ func (c *controller) verifyVIPProposal(ctx context.Context, p proposal) error {
 		return nil
 	}
 	switch p.Kind {
-	case "wg.peer", "wg.revoke":
+	case "wg.peer", "wg.revoke", "mihomo.peer_exit":
 		if p.Interface != c.clusterConfig().Interface {
 			return errors.New("Выберите интерфейс WireGuard подключённой пары")
 		}
