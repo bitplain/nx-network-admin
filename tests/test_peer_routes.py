@@ -107,6 +107,29 @@ class PeerExitTests(unittest.TestCase):
             self.route("B")
         self.assertIn(legacy, self.config.read_bytes())
 
+    def test_exact_source_rule_is_read_only_and_conflicts_stay_visible(self):
+        existing = (
+            b"- SRC-IP-CIDR,10.8.0.14/32,A\n"
+            b"- SRC-IP-CIDR6,fd42:0::14/128,A\n"
+            b"- SRC-IP-CIDR,10.8.0.15/32,B\n"
+        )
+        cases = (
+            (b"", ("legacy", "A"), ("legacy", "B")),
+            (b"- SRC-IP-CIDR,10.8.0.14/32,B\n", ("conflict", ""), ("legacy", "B")),
+            (b"- SRC-IP-CIDR,10.8.0.0/24,B\n", ("conflict", ""), ("conflict", "")),
+        )
+        for added, expected_first, expected_second in cases:
+            with self.subTest(added=added):
+                self.live_yaml = RAW.replace(b"- RULE-SET,shared", added + existing + b"- RULE-SET,shared")
+                self.config.write_bytes(self.live_yaml)
+                first, second = routes.inventory(m._Host(self.policy), self.wg_policy)["peers"]
+                self.assertEqual((first["mode"], first["exit"]), expected_first)
+                self.assertEqual((second["mode"], second["exit"]), expected_second)
+                self.assertFalse(first["editable"])
+                self.assertFalse(second["editable"])
+                with self.assertRaisesRegex(ValueError, "existing manual rule"):
+                    self.route("B")
+
     def test_new_shared_provider_inherits_existing_assignment(self):
         self.route("B")
         original = self.config.read_bytes()

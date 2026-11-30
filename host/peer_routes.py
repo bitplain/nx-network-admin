@@ -232,8 +232,11 @@ def _classify_legacy(rules, exits):
         if not target or target in {"DIRECT", "REJECT", "REJECT-DROP", COMMON}:
             continue
         match = LEGACY.match(rule)
-        if match and target in exits:
-            legacy[match[1]].add(target)
+        addresses = [match[1]] if match else []
+        if len(parts) == 3 and parts[0] in {"SRC-IP-CIDR", "SRC-IP-CIDR6"}:
+            addresses = _host_addresses([parts[1]])
+        if addresses and target in exits:
+            legacy[addresses[0]].add(target)
         else:
             other.update(SOURCE.findall(rule))
     return legacy, other
